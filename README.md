@@ -1,7 +1,8 @@
 # Dragoon
 
-An optimizing JIT library for emulators, written in Rust with a C/C++ API. It understands guest registers, memory spaces,
-dirty-memory tracking, and exits, while the emulator keeps full control of its own runtime.
+An optimizing JIT library for emulators, written in Rust with a C/C++ API.
+
+Dragoon is deliberately designed as a "Tier 1.5" compiler rather than a full multi-tier optimizing JIT. Console games are already compiled by optimizing C and C++ compilers, so heavy general-purpose optimization passes spend compile time redoing work that has already been done. Instead, Dragoon keeps compilation linear and spends its budget on the problems unique to emulation: whole-function regions, good register allocation across guest blocks, merged memory checks, coalesced dirty marks, and cheap exit boundaries.
 
 Dragoon provides a specified [IR](docs/ir.md) with a reference evaluator, guest decoders for **MIPS R4300**, **PowerPC**,
 and **AArch64**, a custom x86-64 backend, and an [engine](docs/engine.md) that handles region compilation, background precompilation, linking, hooking, and code invalidation.
