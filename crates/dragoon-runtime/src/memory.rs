@@ -4,15 +4,18 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// Executable memory for all threads that compile. Each takes pieces of it, so that they do not wait for each other.
+/// Memory for all threads that compile. Each takes pieces of it, so that they do not wait for each other.
 ///
-/// It is writable and executable at once, which is fine for a prototype but not for macOS or a careful emulator.
+/// Executable arenas are writable and executable at once; data arenas (for bytecode interpreters) are read-write only
+/// and never allocate executable memory.
 #[derive(Debug)]
 pub struct Arena {
     space: Reserved,
     /// Where the first huge page is in there.
     first: usize,
     size: usize,
+    /// Whether pages in this arena may be executed as machine code.
+    executable: bool,
     /// Bytes that belong to pieces.
     taken: AtomicUsize,
 }
@@ -36,14 +39,27 @@ const REACH: usize = 2 << 30;
 impl Arena {
     /// Reserves `size` bytes, less than 2 GiB because regions jump to each other with 32-bit distances.
     pub fn new(size: usize) -> Arc<Self> {
-        Self::from(Reserved::new(Self::whole(size)), size)
+        Self::from(Reserved::new(Self::whole(size)), size, true)
+    }
+
+    /// Reserves `size` bytes of read-write data memory (never executable), for backends that do not emit machine code.
+    pub fn new_data(size: usize) -> Arc<Self> {
+        Self::from(Reserved::new(Self::whole(size)), size, false)
     }
 
     /// The same, but if there is room not far below this address, so that code reaches what is there with 32-bit distances.
     pub fn below(end: usize, size: usize) -> Arc<Self> {
         match Reserved::within(end.saturating_sub(REACH)..end, Self::whole(size)) {
-            Some(space) => Self::from(space, size),
+            Some(space) => Self::from(space, size, true),
             None => Self::new(size),
+        }
+    }
+
+    /// Like [`Self::below`], for read-write data memory that is never executable.
+    pub fn below_data(end: usize, size: usize) -> Arc<Self> {
+        match Reserved::within(end.saturating_sub(REACH)..end, Self::whole(size)) {
+            Some(space) => Self::from(space, size, false),
+            None => Self::new_data(size),
         }
     }
 
@@ -52,15 +68,21 @@ impl Arena {
         size.next_multiple_of(PAGE) + LARGE
     }
 
-    fn from(space: Reserved, size: usize) -> Arc<Self> {
+    fn from(space: Reserved, size: usize, executable: bool) -> Arc<Self> {
         let whole = size.next_multiple_of(PAGE);
         // Game code is spread over several megabytes, more than the processor knows small pages for.
         let first = space.start().align_offset(LARGE);
         if cfg!(unix) {
-            space.allow(first..first + whole, Rights::Execute);
+            let rights = if executable { Rights::Execute } else { Rights::Write };
+            space.allow(first..first + whole, rights);
         }
         space.prefer_large(first..first + whole);
-        Arc::new(Self { space, first, size, taken: AtomicUsize::new(0) })
+        Arc::new(Self { space, first, size, executable, taken: AtomicUsize::new(0) })
+    }
+
+    /// Whether this arena maps executable pages.
+    pub fn is_executable(&self) -> bool {
+        self.executable
     }
 
     /// The addresses before it that all of its code reaches with 32-bit distances.
@@ -82,7 +104,8 @@ impl Arena {
         if cfg!(windows) {
             // Memory only for what is in use: Windows counts all that could be touched.
             let pages = at / PAGE * PAGE..(at + size).next_multiple_of(PAGE);
-            self.space.allow(self.first + pages.start..self.first + pages.end, Rights::Execute);
+            let rights = if self.executable { Rights::Execute } else { Rights::Write };
+            self.space.allow(self.first + pages.start..self.first + pages.end, rights);
         }
         let start = unsafe { self.space.start().add(self.first + at) };
         let sites = Sites::default();
@@ -95,6 +118,11 @@ impl Memory {
     /// Reserves `size` bytes for one thread.
     pub fn new(size: usize) -> Self {
         Arena::new(size).take(size).unwrap()
+    }
+
+    /// Reserves `size` bytes of read-write data memory (never executable) for one thread.
+    pub fn new_data(size: usize) -> Self {
+        Arena::new_data(size).take(size).unwrap()
     }
 
     /// The arena this is from.

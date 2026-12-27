@@ -1,0 +1,18 @@
+[package]
+name = "dragoon-interp"
+description = "Fast threaded C interpreter backend for Dragoon IR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dragoon-ir = { path = "../dragoon-ir" }
+dragoon-runtime = { path = "../dragoon-runtime" }
+
+[dev-dependencies]
+dragoon-engine = { path = "../dragoon-engine" }
+dragoon-testing = { path = "../dragoon-testing" }
+
+[lints]
+workspace = true

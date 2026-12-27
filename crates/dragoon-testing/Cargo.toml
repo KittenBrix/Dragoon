@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 dragoon-cranelift = { path = "../dragoon-cranelift" }
+dragoon-interp = { path = "../dragoon-interp" }
 dragoon-ir = { path = "../dragoon-ir" }
 dragoon-runtime = { path = "../dragoon-runtime" }
 dragoon-x64 = { path = "../dragoon-x64" }

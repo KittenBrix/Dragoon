@@ -1,0 +1,182 @@
+//! Fast threaded C interpreter backend for Dragoon IR.
+//!
+//! Runs the same optimized IR as the JIT as a [`dragoon_runtime::Backend`], emitting 8-byte
+//! bytecode into non-executable data memory and executing it via Clang `preserve_none` + `musttail`
+//! handlers with direct in-place region links, pinned guest registers, and extensible
+//! emulator-supplied superinstructions.
+
+// Calls into the compiled C threaded handler runtime and patches data bytecode links.
+#![allow(unsafe_code)]
+
+mod lower;
+mod ops;
+mod tables;
+
+use dragoon_ir::Function;
+use dragoon_ir::guest::Reg;
+use dragoon_ir::ir::Value;
+use dragoon_runtime::{Backend, Cost, Entry, Jump, Memory, Region, Setup};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+use tables::{OwnedSetup, dragoon_interp_enter};
+
+pub use lower::encode_custom;
+pub use ops::{BASE_OP_COUNT, MAX_OPS, Op as BaseOp};
+
+/// Returns the C handler function pointer for a built-in opcode.
+pub fn base_handler(op: BaseOp) -> usize {
+    unsafe { *tables::dragoon_interp_base_table().add(op as usize) }
+}
+
+/// Tuning parameters for the threaded interpreter backend.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Tuning {
+    /// Up to two guest registers to keep in host CPU registers across handlers
+    /// (for example, a stack pointer and primary return/argument register).
+    /// Must refer to `I32` or `I64` registers in `Setup::guest.regs`.
+    pub pinned: [Option<Reg>; 2],
+}
+
+/// Optional fast paths for stores that miss the fast path of a checked space.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Quick {
+    /// First argument of [`Self::store`].
+    pub user: usize,
+    /// Stateless slow-store callback: `(user, address, value, acc)`.
+    pub store: Option<unsafe extern "C" fn(usize, u64, u64, u32) -> u64>,
+    /// Optional write-gather pipe checked before [`Self::store`].
+    pub pipe: Option<Pipe>,
+    /// Optional fixed host address below 2 GiB of Space 0 memory.
+    pub low: Option<i32>,
+    /// When true, a wrong address in a guarded space leaves with `Why::Fault`.
+    pub leave_on_fault: bool,
+}
+
+/// A memory-mapped write-gather pipe.
+#[derive(Clone, Copy, Debug)]
+pub struct Pipe {
+    /// Bits of the address to test.
+    pub mask: u64,
+    /// Expected masked value.
+    pub value: u64,
+    /// Byte offset of the write pointer in the guest state.
+    pub cur: i32,
+    /// Byte offset of the buffer end pointer in the guest state.
+    pub end: i32,
+}
+
+/// Callback that recognizes a custom superinstruction pattern at the start of `window`
+/// and returns `(ir_insts_consumed, bytecode_words)` using `op_id`.
+pub type CustomMatcher = dyn Fn(
+        &Function,
+        &[Value],
+        u16,
+        &mut dyn FnMut(Value) -> Option<u8>,
+        &mut dyn FnMut(Value) -> Option<u64>,
+    ) -> Option<(usize, Vec<u64>)>
+    + Send
+    + Sync;
+
+/// A custom fused handler supplied by an emulator (for example, profile-selected game superinstructions).
+///
+/// The handler pointer must point to a C function using the `dragoon_interp_handler_t`
+/// (`preserve_none` + `musttail`) signature defined in `include/dragoon_interp.h`.
+pub struct CustomOp {
+    /// Function pointer (`dragoon_interp_handler_t`) registered into the dispatch table.
+    pub handler: usize,
+    /// IR pattern matcher run during lowering.
+    pub matcher: Box<CustomMatcher>,
+}
+
+/// Compiles Dragoon IR to threaded interpreter bytecode.
+pub struct Compiler {
+    setup: Arc<OwnedSetup>,
+    scratch: lower::Scratch,
+}
+
+impl Compiler {
+    /// Creates a new interpreter backend with default tuning.
+    pub fn new(setup: Setup, tuning: Tuning) -> Self {
+        Self::with(setup, tuning, Quick::default(), vec![])
+    }
+
+    /// Creates a new interpreter backend with optional quick-store/pipe paths and custom superinstructions.
+    pub fn with(setup: Setup, tuning: Tuning, quick: Quick, custom_ops: Vec<Arc<CustomOp>>) -> Self {
+        Self { setup: OwnedSetup::new(setup, tuning, quick, custom_ops), scratch: lower::Scratch::default() }
+    }
+}
+
+/// Atomically patches a direct bytecode link word in place (data memory, never executable).
+unsafe fn set_jump(at: usize, to: usize) {
+    unsafe { (*(at as *const AtomicUsize)).store(to, Ordering::Release) };
+}
+
+impl Backend for Compiler {
+    fn executable(&self) -> bool {
+        false
+    }
+
+    fn entry(&mut self, _memory: &mut Memory) -> Entry {
+        // Static C entry trampoline in .text — allocates zero executable memory.
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "sysv64" fn enter(
+            state: *mut u8,
+            code: usize,
+            out_exit: *mut std::mem::MaybeUninit<dragoon_runtime::Exit>,
+        ) -> usize {
+            unsafe { dragoon_interp_enter(state, code, out_exit.cast()) }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "C" fn enter(
+            state: *mut u8,
+            code: usize,
+            out_exit: *mut std::mem::MaybeUninit<dragoon_runtime::Exit>,
+        ) -> usize {
+            unsafe { dragoon_interp_enter(state, code, out_exit.cast()) }
+        }
+        Entry(enter)
+    }
+
+    fn compile(&mut self, f: &Function, memory: &mut Memory) -> Region {
+        let start = Instant::now();
+        let mut lowered = lower::lower(&self.setup, f, &mut self.scratch);
+        let lowered_time = start.elapsed();
+
+        let base_addr = memory.next();
+        assert_eq!(base_addr % 8, 0, "bytecode arena must be 8-byte aligned");
+
+        // Initialize every direct link word to point to its own unlinked exit stub.
+        let mut jumps = Vec::with_capacity(lowered.jumps.len());
+        for &(pc, patch_word, exit_word) in &lowered.jumps {
+            let at = base_addr + patch_word * 8;
+            let exit = base_addr + exit_word * 8;
+            lowered.code[patch_word] = exit as u64;
+            jumps.push(Jump { pc, at, exit, set: set_jump });
+        }
+
+        let byte_len = lowered.code.len() * 8;
+        let bytes = unsafe { std::slice::from_raw_parts(lowered.code.as_ptr().cast::<u8>(), byte_len) };
+        memory.add(bytes);
+
+        let entries = lowered.entries.iter().map(|&(pc, word)| (pc, base_addr + word * 8)).collect();
+        let cost = Cost {
+            lower: lowered_time,
+            codegen: start.elapsed() - lowered_time,
+            registers: std::time::Duration::ZERO,
+            insts: lowered.inst_count,
+            bytes: byte_len,
+            tables: lowered.tables.size_bytes(),
+        };
+
+        Region {
+            address: base_addr,
+            entries,
+            assumptions: f.assumptions.clone(),
+            cost,
+            jumps,
+            landings: vec![],
+            tables: Box::new(lowered.tables),
+        }
+    }
+}

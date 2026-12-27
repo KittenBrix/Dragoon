@@ -102,6 +102,17 @@ fn x64_thorough() {
 }
 
 #[test]
+fn interp_plain() {
+    programs(How::Interp(dragoon_interp::Tuning::default()), 600..750);
+}
+
+#[test]
+fn interp_pinned() {
+    use dragoon_ir::guest::Reg;
+    programs(How::Interp(dragoon_interp::Tuning { pinned: [Some(Reg(1)), Some(Reg(3))] }), 750..900);
+}
+
+#[test]
 fn icbi_stops() {
     let f = dragoon_ppc::lift(
         &PLAN.guest(),

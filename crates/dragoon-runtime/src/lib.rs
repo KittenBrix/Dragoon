@@ -346,6 +346,12 @@ impl Entry {
 
 /// A compiler for one [`Setup`]. Reuse it: it keeps its working memory.
 pub trait Backend {
+    /// Whether this backend emits executable machine code into [`Memory`].
+    /// Backends that emit data only (such as bytecode interpreters) return `false` so no executable memory is mapped.
+    fn executable(&self) -> bool {
+        true
+    }
+
     /// The way into regions in `memory`. Call this once for each memory, before compiling into it.
     fn entry(&mut self, memory: &mut Memory) -> Entry;
 

@@ -83,6 +83,29 @@ fn engine_with(
     threads: usize,
     layout: Layout,
 ) -> Engine {
+    engine_with_backend(
+        decoder,
+        code,
+        shape,
+        polls,
+        memory,
+        threads,
+        layout,
+        Box::new(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers: false }))),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn engine_with_backend(
+    decoder: Box<dyn Decoder>,
+    code: &Code,
+    shape: Shape,
+    polls: Option<f64>,
+    memory: usize,
+    threads: usize,
+    layout: Layout,
+    backend: Box<dyn Fn(dragoon_runtime::Setup) -> Box<dyn dragoon_runtime::Backend + Send> + Send + Sync>,
+) -> Engine {
     let config = Config {
         layout,
         handlers: handlers(),
@@ -93,7 +116,7 @@ fn engine_with(
         memory,
         threads,
         begin: None,
-        backend: Box::new(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers: false }))),
+        backend,
     };
     Engine::new(decoder, config)
 }
@@ -262,6 +285,99 @@ fn programs(seeds: std::ops::Range<u64>) {
 #[test]
 fn random() {
     programs(1000..1100);
+}
+
+#[test]
+fn random_interp() {
+    let [mut first, mut left, mut right] = std::array::from_fn(|_| Window::new(PLAN));
+    let (mut start, mut want, mut got) = (first.core(), left.core(), right.core());
+    let (mut events, mut sum) = (Events::default(), Stats::default());
+    for seed in 1100..1160 {
+        let mut rng = Rng(seed);
+        let end = begin(&mut rng, &mut first, &mut start);
+        let some = 1 + rng.below32(12) as usize;
+        for (size, polls) in [(some, Some(1.0)), (1024, None)] {
+            let shape = Shape {
+                size,
+                follow: true,
+                live: Live::Loops,
+                inline: 20,
+                entries: rng.below32(2) == 0,
+                join_entries: rng.below32(2) == 0,
+            };
+            left.copy(&mut first);
+            right.copy(&mut first);
+            want.copy(&start);
+            got.copy(&start);
+            let code = Code { core: &raw const *got, range: START..end };
+            let engine = engine_with_backend(
+                Box::new(Decode),
+                &code,
+                shape,
+                polls,
+                8 << 20,
+                1,
+                layout(seed % 4 > 0),
+                Box::new(|setup| {
+                    Box::new(dragoon_interp::Compiler::new(
+                        setup,
+                        dragoon_interp::Tuning {
+                            pinned: [Some(dragoon_ir::guest::Reg(1)), Some(dragoon_ir::guest::Reg(3))],
+                        },
+                    ))
+                }),
+            );
+            got.use_links(engine.table());
+            let mut hooks = HashMap::new();
+            let count = AtomicU64::new(0);
+            for stop in 0..8 {
+                let deadline = want.cycles + u64::from(rng.below32(200));
+                (want.deadline, got.deadline) = (deadline, deadline);
+                go_on(&mut rng, [&mut want, &mut got], end);
+                got.stop.store(u8::from(rng.below32(3) == 0), Relaxed);
+                let anywhere = |rng: &mut Rng| START + rng.below32((end - START) / 4) * 4;
+                for _ in 0..rng.below32(3) {
+                    let pc = anywhere(&mut rng);
+                    let engine_at = (&raw const engine).cast_mut().cast();
+                    let (hook, new) = match rng.below32(4) {
+                        0 => (Some(Hook::Stop(pc)), Some(Instead::Stop)),
+                        1 => (Some(Hook::Call(step, engine_at)), Some(Instead::Call)),
+                        2 => (Some(Hook::Call(original, count.as_ptr().cast())), Some(Instead::Original)),
+                        _ => (None, None),
+                    };
+                    engine.hook(pc.into(), hook);
+                    match new {
+                        Some(new) => hooks.insert(pc, new),
+                        None => hooks.remove(&pc),
+                    };
+                }
+                match rng.below32(5) {
+                    0 => engine.flush(),
+                    1 => _ = engine.invalidate(anywhere(&mut rng).into(), 4),
+                    2 => assert_eq!(engine.check(0, 1 << 16), 0),
+                    3 => {
+                        let pcs: Vec<_> = (0..4).map(|_| anywhere(&mut rng).into()).collect();
+                        engine.precompile(pcs.into_iter(), got.gqr);
+                        engine.wait();
+                    }
+                    _ => {}
+                }
+                interpret(&mut want, &hooks);
+                run(&engine, &mut got, &mut events);
+                let what = format_args!("interp seed {seed}, stop {stop}, {shape:?}, hooks {hooks:x?}");
+                got.compare(&want, &what);
+                right.compare(&mut left, &what);
+                if engine.stats().changed > 200 {
+                    break;
+                }
+            }
+            let s = engine.stats();
+            sum.regions += s.regions;
+            sum.changed += s.changed;
+            sum.flushes += s.flushes;
+        }
+    }
+    assert!(events.iter().all(|&n| n > 50) && sum.changed > 50 && sum.flushes > 5);
 }
 
 unsafe extern "C" fn ask(_: *mut c_void, state: *mut u8, _: u64) -> u64 {

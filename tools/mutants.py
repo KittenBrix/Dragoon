@@ -764,6 +764,19 @@ BUGS = [
     ("engine: Why::Fault not unmerged on first fault", "engine/lib", "self.faulted(at(layout.pc));", ""),
     ("capi: ppc ignores guarded option", "capi/ppc", "guarded: self.guarded,", "guarded: false,"),
     ("capi: ppc ignores low option", "capi/ppc", "let low = (m.low != 0).then(|| i32::try_from(m.low).expect(\"low address must fit below 2 GiB\"));", "let low = None;"),
+    ("interp: data arena is mapped executable", "runtime/memory", "let rights = if executable { Rights::Execute } else { Rights::Write };", "let rights = Rights::Execute;"),
+    ("interp: backend asks for executable memory", "interp/lib", "fn executable(&self) -> bool {\n        false\n    }", "fn executable(&self) -> bool {\n        true\n    }"),
+    ("interp: direct link patches to wrong target", "interp/lib", "unsafe { (*(at as *const AtomicUsize)).store(to, Ordering::Release) };", "unsafe { (*(at as *const AtomicUsize)).store(to.wrapping_add(8), Ordering::Release) };"),
+    ("interp: pinned register used after modification", "interp/lower", "pin_use_safe[idx] = false;", ""),
+    ("interp: phi coalescing ignores lifetime interference", "interp/lower", "&& !active_in_slot[s as usize].iter().any(|&u| interferes(&ranges[u], &ranges[v]))", "&& true"),
+    ("interp: cold-only rematerialization skipped", "interp/lower", "if self.scratch.locs[v.0 as usize] != VLoc::ColdOnly {", "if true {"),
+    ("interp: acc-only output skips multi-use vreg write", "interp/lower", "if !self.is_single_use(v) {\n            return false;\n        }\n        match next_v {", "if false && !self.is_single_use(v) {\n            return false;\n        }\n        match next_v {"),
+    ("interp: St32beMaskChkA cold exit reads vreg instead of acc_i", "interp/lower", "self.cold[cold_idx].val_loc_kind = LOC_ACC_I;", ""),
+    ("interp: custom superinstruction hook ignored", "interp/lower", "if let Some(consumed) = self.try_custom_ops(b, &insts[i..end_idx]) {", "if let Some(consumed) = None::<usize> { let _ = self.try_custom_ops(b, &insts[i..end_idx]);"),
+    ("interp: fma_single double-rounds instead of single-rounding", "interp/c/interp.c", "if (DRAGOON_INTERP_UNLIKELY(mid || subnorm_or_nan)) {", "if (0 && (mid || subnorm_or_nan)) {"),
+    ("interp: direct link table ignores unaligned pc bits", "interp/c/interp.c", "uint64_t idx = (d >> s) | (d << ((-s) & 63u));", "uint64_t idx = d >> s;"),
+    ("interp: cold eval skips rematerialization", "interp/c/cold.c", "eval_cold_temps(cold, vregs, acc_i, acc_f, pin0, pin1, eval_vals);", "(void)eval_vals;"),
+    ("interp: capi interpreter uses executable x64 backend", "capi/ppc", "interp_slow(Box::new(decode), options, 0, estimates.to_vec(), slow, [Some(Reg(1)), Some(Reg(3))])", "x64_slow(Box::new(decode), options, 0, estimates.to_vec(), slow)"),
 ]
 
 # The same, for code that only Windows runs.
@@ -783,13 +796,15 @@ WINDOWS = [
 def attempt(copy, bug):
     name, file, old, new = bug
     environment = ENVIRONMENT | {"CARGO_TARGET_DIR": str(copy / "target")}
-    crate, file = file.split("/")
-    src = copy / f"crates/dragoon-{crate}/src/{file}.rs"
+    crate, file = file.split("/", 1)
+    src = copy / f"crates/dragoon-{crate}/{file}" if file.startswith("c/") else copy / f"crates/dragoon-{crate}/src/{file}.rs"
     text = src.read_text()
     if old and old not in text:
         return "OUT OF DATE: text to replace not found"
     # The MIPS programs test the backends too: the toy guest has no delay slots.
-    crates = {"cranelift": [crate, "mips", "ppc"], "x64": [crate, "mips", "ppc", "arm64"], "runtime": ["cranelift", "x64", "mips", "ppc"], "ir": ["ir", "x64", "arm64"], "engine": ["ppc"]}.get(crate, [crate])
+    crates = {"cranelift": [crate, "mips", "ppc"], "x64": [crate, "mips", "ppc", "arm64"], "interp": [crate, "mips", "ppc"], "runtime": ["cranelift", "x64", "mips", "ppc"], "ir": ["ir", "x64", "arm64"], "engine": ["ppc"]}.get(crate, [crate])
+    if "data arena" in name:
+        crates = ["interp"]
     if file in ("builder", "checks", "polls", "shape", "signed"):
         crates += ["mips", "ppc"]
     test = {"engine": "engine", "capi": "header"}.get(crate, "random")
@@ -800,6 +815,8 @@ def attempt(copy, bug):
         cargo += ["--test", "checks", "--test", "forward", "--test", "rules"]
     if "x64" in crates:
         cargo += ["--test", "vectors"]
+    if "interp" in crates:
+        cargo += ["--test", "vectors", "--test", "engine"]
     if "arm64" in crates:
         cargo += ["--test", "known"]
     if any(w in name for w in ["claims a place", "pieces of", "a hooked instruction", "nobody counts", "nobody has", "nobody looks there", "quick", "does not look"]):
@@ -829,7 +846,24 @@ def attempt(copy, bug):
     if "others can" in name:
         cargo += ["--test", "cores"]
     # Only the tests that run this backend.
-    only = {"cranelift": ["--", "--skip", "x64"], "x64": ["--", "--skip", "cranelift"]}.get(crate, [])
+    only = {
+        "cranelift": ["--", "--skip", "x64", "--skip", "interp"],
+        "x64": ["--", "--skip", "cranelift", "--skip", "interp"],
+        "interp": [
+            "--",
+            "interp",
+            "random_plain",
+            "random_pinned",
+            "links",
+            "operations",
+            "fma_rounds_once",
+            "nans_both_rules",
+            "vector_ops_and_helpers",
+            "no_executable_memory_anywhere",
+            "custom_superinstruction_hook",
+            "interpreter_names_no_guest",
+        ],
+    }.get(crate, [])
     try:
         src.write_text(text.replace(old, new) if old else text)
         if subprocess.run(cargo + ["--no-run"], cwd=copy, capture_output=True, env=environment).returncode:

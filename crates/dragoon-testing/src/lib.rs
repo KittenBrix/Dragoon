@@ -42,6 +42,8 @@ pub enum How {
     Cranelift(dragoon_cranelift::Tuning),
     /// Our own.
     X64(dragoon_x64::Tuning),
+    /// Fast threaded C interpreter.
+    Interp(dragoon_interp::Tuning),
 }
 
 impl How {
@@ -50,6 +52,7 @@ impl How {
         match self {
             How::Cranelift(t) => Box::new(dragoon_cranelift::Compiler::new(setup, t)),
             How::X64(t) => Box::new(dragoon_x64::Compiler::new(setup, t)),
+            How::Interp(t) => Box::new(dragoon_interp::Compiler::new(setup, t)),
         }
     }
 }
@@ -87,7 +90,7 @@ pub struct Mode {
 impl Mode {
     /// The same without what the backend cannot do.
     pub fn possible(mut self) -> Self {
-        self.shape.entries &= matches!(self.how, How::X64(_));
+        self.shape.entries &= matches!(self.how, How::X64(_) | How::Interp(_));
         self
     }
 }

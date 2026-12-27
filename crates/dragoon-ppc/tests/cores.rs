@@ -283,6 +283,8 @@ fn counts(how: How) {
 
 const X64: How = How::X64(dragoon_x64::Tuning { thorough_registers: false });
 const CRANELIFT: How = How::Cranelift(dragoon_cranelift::Tuning { optimize: false, thorough_registers: false });
+const INTERP: How =
+    How::Interp(dragoon_interp::Tuning { pinned: [Some(dragoon_ir::guest::Reg(1)), Some(dragoon_ir::guest::Reg(3))] });
 
 #[test]
 fn x64() {
@@ -296,6 +298,12 @@ fn cranelift() {
 }
 
 #[test]
+fn interp() {
+    cores(INTERP, Linking::Patch);
+    cores(INTERP, Linking::Calls);
+}
+
+#[test]
 fn x64_counts() {
     counts(X64);
 }
@@ -303,4 +311,9 @@ fn x64_counts() {
 #[test]
 fn cranelift_counts() {
     counts(CRANELIFT);
+}
+
+#[test]
+fn interp_counts() {
+    counts(INTERP);
 }

@@ -219,6 +219,13 @@ dragoon_engine *dragoon_ppc_new(const dragoon_options *options, const dragoon_pp
 dragoon_engine *dragoon_ppc_memory_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
                                        const dragoon_compute estimates[2], const dragoon_ppc_memory *memory);
 
+/* Like dragoon_ppc_new and dragoon_ppc_memory_new, using the threaded C interpreter backend. Emits bytecode into
+ * non-executable data memory (never allocates executable memory) and pins r1 and r3 in host CPU registers. */
+dragoon_engine *dragoon_ppc_interp_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
+                                       const dragoon_compute estimates[2]);
+dragoon_engine *dragoon_ppc_interp_memory_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
+                                              const dragoon_compute estimates[2], const dragoon_ppc_memory *memory);
+
 /* A field of the condition register as four bits, from less (8) to summary overflow (1), and the other way round. */
 uint32_t dragoon_ppc_field(uint64_t field);
 uint64_t dragoon_ppc_from_field(uint32_t bits);

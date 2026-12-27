@@ -293,6 +293,66 @@ fn x64_slow(
     engine
 }
 
+/// Like [`x64_slow`], using the threaded C interpreter backend (zero executable memory).
+fn interp_slow(
+    decoder: Box<dyn Decoder>,
+    options: &Options,
+    start: u64,
+    helpers: Vec<Compute>,
+    slow: Option<SlowHandlers>,
+    pinned: [Option<dragoon_ir::guest::Reg>; 2],
+) -> *mut Engine {
+    let at = options.layout;
+    let layout = Layout {
+        cycles: at.cycles,
+        deadline: at.deadline,
+        pc: at.pc,
+        next: at.next,
+        bases: decoder.guest().spaces.iter().filter(|s| !s.flat()).map(|_| at.memory).collect(),
+        stop: Some(at.stop),
+        links: Some(Links::Direct(Direct { table: at.table, start, count: 1 << 30, shift: 2, twice: false })),
+        patch: true,
+        counts: !options.uncounted,
+        calls: None,
+    };
+    let handlers = match &slow {
+        Some(_) => Handlers { load: capi_slow_load, store: capi_slow_store, helpers },
+        None => Handlers { load: no_load, store: no_store, helpers },
+    };
+    let quick = slow
+        .as_ref()
+        .map(|s| dragoon_interp::Quick {
+            user: options.user as usize,
+            store: s.fast_store,
+            pipe: s.pipe.map(|p| dragoon_interp::Pipe { mask: p.mask, value: p.value, cur: p.cur, end: p.end }),
+            low: s.low,
+            leave_on_fault: s.leave_on_fault,
+        })
+        .unwrap_or_default();
+    let config = Config {
+        layout: layout.clone(),
+        handlers,
+        fetch: (options.fetch, options.user),
+        shape: Shape::BEST,
+        polls: None,
+        isolated: options.isolated,
+        memory: options.memory as usize,
+        threads: options.threads as usize,
+        begin: options.begin,
+        backend: Box::new(move |setup| {
+            Box::new(dragoon_interp::Compiler::with(setup, dragoon_interp::Tuning { pinned }, quick, vec![]))
+        }),
+    };
+    let engine = Box::into_raw(Box::new(Engine::new(decoder, config)));
+    if let Some(s) = slow {
+        let ptr = Box::into_raw(Box::new(Slow { user: options.user, layout, load: s.load, store: s.store })) as usize;
+        SLOW.get_or_init(Default::default).write().unwrap().insert(engine as usize, ptr);
+        SLOW_EPOCH.fetch_add(1, Ordering::Release);
+        HAS_SLOW.store(true, Ordering::Release);
+    }
+    engine
+}
+
 /// Ends an engine.
 ///
 /// # Safety

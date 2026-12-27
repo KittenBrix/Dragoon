@@ -346,7 +346,7 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
         "{entered} regions entered, {stepped} instructions interpreted, {failed} merged checks failed, {faulted} accesses \
          faulted, {changed} times changed code"
     );
-    assert!(failed > 100 && (faulted > 100 || matches!(how, How::Cranelift(_))));
+    assert!(failed > 100 && (faulted > 100 || matches!(how, How::Cranelift(_) | How::Interp(_))));
 }
 
 /// Accesses at and around both ends of RDRAM, one by one and in groups that share a check.
@@ -482,6 +482,11 @@ fn edges_x64() {
 }
 
 #[test]
+fn edges_interp() {
+    edges(How::Interp(dragoon_interp::Tuning::default()));
+}
+
+#[test]
 fn cranelift_plain() {
     programs(How::Cranelift(Tuning { optimize: false, thorough_registers: false }), 0..100);
 }
@@ -499,4 +504,15 @@ fn x64_quick() {
 #[test]
 fn x64_thorough() {
     programs(How::X64(dragoon_x64::Tuning { thorough_registers: true }), 400..600);
+}
+
+#[test]
+fn interp_plain() {
+    programs(How::Interp(dragoon_interp::Tuning::default()), 600..750);
+}
+
+#[test]
+fn interp_pinned() {
+    use dragoon_ir::guest::Reg;
+    programs(How::Interp(dragoon_interp::Tuning { pinned: [Some(Reg(29)), Some(Reg(2))] }), 750..900);
 }

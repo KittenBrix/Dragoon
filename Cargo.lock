@@ -178,6 +178,7 @@ version = "0.0.0"
 dependencies = [
  "dragoon-arm64",
  "dragoon-engine",
+ "dragoon-interp",
  "dragoon-ir",
  "dragoon-ppc",
  "dragoon-runtime",
@@ -206,6 +207,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dragoon-interp"
+version = "0.0.0"
+dependencies = [
+ "dragoon-engine",
+ "dragoon-ir",
+ "dragoon-runtime",
+ "dragoon-testing",
+]
+
+[[package]]
 name = "dragoon-ir"
 version = "0.0.0"
 
@@ -214,6 +225,7 @@ name = "dragoon-mips"
 version = "0.0.0"
 dependencies = [
  "dragoon-cranelift",
+ "dragoon-interp",
  "dragoon-ir",
  "dragoon-runtime",
  "dragoon-testing",
@@ -226,6 +238,7 @@ version = "0.0.0"
 dependencies = [
  "dragoon-cranelift",
  "dragoon-engine",
+ "dragoon-interp",
  "dragoon-ir",
  "dragoon-runtime",
  "dragoon-testing",
@@ -246,6 +259,7 @@ name = "dragoon-testing"
 version = "0.0.0"
 dependencies = [
  "dragoon-cranelift",
+ "dragoon-interp",
  "dragoon-ir",
  "dragoon-runtime",
  "dragoon-x64",

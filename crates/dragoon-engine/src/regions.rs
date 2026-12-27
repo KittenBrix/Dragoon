@@ -131,6 +131,8 @@ pub(crate) struct Compiled {
 /// All regions. One thread at a time changes them.
 pub(crate) struct Shared {
     arena: Arc<Arena>,
+    /// Whether the arena maps executable pages.
+    executable: bool,
     /// How often all regions have gone. Those that belong to an earlier time must not come back.
     age: u64,
     regions: Parts<(u64, Kind), Arc<Compiled>>,
@@ -155,9 +157,12 @@ impl Shared {
         self.arena.before()
     }
 
-    pub(crate) fn new(memory: usize, near: u64) -> Self {
+    pub(crate) fn new(memory: usize, near: u64, executable: bool) -> Self {
+        let arena =
+            if executable { Arena::below(near as usize, memory) } else { Arena::below_data(near as usize, memory) };
         Self {
-            arena: Arena::below(near as usize, memory),
+            arena,
+            executable,
             age: 0,
             regions: Parts::default(),
             pages: Map::default(),
@@ -443,7 +448,7 @@ impl Inner {
                     }
                     c.backend
                 }
-                None => (self.config.backend)(self.setup.clone()),
+                None => self.fresh.lock().unwrap().pop().unwrap_or_else(|| (self.config.backend)(self.setup.clone())),
             };
             self.entry.store(backend.entry(&mut memory).0 as usize, Release);
             return Compiler { backend, memory, age: shared.age };
@@ -688,11 +693,12 @@ impl Inner {
         shared.regions.iter().for_each(|((pc, _), _)| self.table.set(*pc, 0));
         let changes = std::mem::take(&mut shared.changes);
         let check_fails = std::mem::take(&mut shared.check_fails);
+        let executable = shared.executable;
         *shared = Shared {
             age: shared.age + 1,
             changes,
             check_fails,
-            ..Shared::new(self.config.memory, self.table.links().start)
+            ..Shared::new(self.config.memory, self.table.links().start, executable)
         };
         self.compilers.lock().unwrap().clear();
         self.stats.lock().unwrap().flushes += 1;

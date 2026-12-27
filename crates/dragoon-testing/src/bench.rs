@@ -108,7 +108,8 @@ impl Cycles {
 fn modes() -> Vec<(String, Mode)> {
     let text = std::env::var("MODES").unwrap_or("best,sync,live,block,64,inline0,unmerged,table,cl,quick".into());
     let mode = |name: &str| {
-        let (mut cranelift, mut optimize, mut thorough_registers) = (false, false, true);
+        let (mut cranelift, mut interp, mut optimize, mut thorough_registers) = (false, false, false, true);
+        let mut pinned = [None, None];
         let (mut shape, mut link, mut merge, mut polls) = (Shape::BEST, Linking::Patch, true, Some(LEAST));
         let mut guard = false;
         let number = |n: &str| n.parse::<f64>().unwrap_or_else(|_| panic!("unknown mode {name}"));
@@ -131,12 +132,23 @@ fn modes() -> Vec<(String, Mode)> {
                 "calls" => link = Linking::Calls,
                 "unlinked" => link = Linking::Never,
                 "cl" => cranelift = true,
+                "interp" => interp = true,
+                n if n.starts_with("pin") => {
+                    for (i, part) in n[3..].split('-').take(2).enumerate() {
+                        if !part.is_empty() {
+                            let r: u16 = part.parse().unwrap_or_else(|_| panic!("bad pin in {name}"));
+                            pinned[i] = Some(dragoon_ir::guest::Reg(r));
+                        }
+                    }
+                }
                 "opt" => optimize = true,
                 "quick" => thorough_registers = false,
                 size => shape.size = number(size) as usize,
             }
         }
-        let how = if cranelift {
+        let how = if interp {
+            How::Interp(dragoon_interp::Tuning { pinned })
+        } else if cranelift {
             How::Cranelift(dragoon_cranelift::Tuning { optimize, thorough_registers })
         } else {
             assert!(!optimize, "only Cranelift has an optimizer");

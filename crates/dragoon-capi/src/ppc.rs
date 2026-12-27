@@ -1,6 +1,6 @@
-use crate::{CapiPipe, Compute, FastStore, Marks, Options, SlowHandlers, SlowLoad, SlowStore, x64_slow};
+use crate::{CapiPipe, Compute, FastStore, Marks, Options, SlowHandlers, SlowLoad, SlowStore, interp_slow, x64_slow};
 use dragoon_engine::{Context, Decoder, Engine};
-use dragoon_ir::guest::{Base, ByteMap, Space, Storage};
+use dragoon_ir::guest::{Base, ByteMap, Reg, Space, Storage};
 use dragoon_ir::{Around, Function, Guest, Shape, Type};
 use dragoon_ppc::{Liveness, Offsets};
 use dragoon_x64::Pipe;
@@ -107,19 +107,13 @@ pub unsafe extern "C" fn dragoon_ppc_new(
     unsafe { dragoon_ppc_memory_new(options, registers, estimates, std::ptr::null()) }
 }
 
-/// An engine for PowerPC code with a checked memory window, slow-path handlers and optional dirty marks.
-///
-/// # Safety
-/// See `dragoon.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dragoon_ppc_memory_new(
-    options: *const Options,
-    registers: *const Registers,
-    estimates: *const [Compute; 2],
-    memory: *const PpcMemory,
-) -> *mut Engine {
-    let (options, r, estimates, mem) = unsafe { (&*options, &*registers, &*estimates, memory.as_ref()) };
-    let Registers { gpr, fpr, cr, lr, ctr, ca, gqr, reserve, reserved } = *r;
+fn ppc_setup(
+    options: &Options,
+    registers: &Registers,
+    mem: Option<&PpcMemory>,
+    catch_faults: bool,
+) -> (Decode, Option<SlowHandlers>) {
+    let Registers { gpr, fpr, cr, lr, ctr, ca, gqr, reserve, reserved } = *registers;
     let at = Offsets { gpr, fpr, cr, lr, ctr, ca, gqr, reserve, reserved };
     let (check_mask, check_value, offset_mask, guarded, dirty, slow, msr) = match mem {
         Some(m) => {
@@ -131,7 +125,7 @@ pub unsafe extern "C" fn dragoon_ppc_memory_new(
             });
             let pipe =
                 unsafe { m.pipe.as_ref() }.map(|p| Pipe { mask: p.mask, value: p.value, cur: p.cur, end: p.end });
-            if m.guarded {
+            if m.guarded && catch_faults {
                 dragoon_runtime::faults::catch();
             }
             let low = (m.low != 0).then(|| i32::try_from(m.low).expect("low address must fit below 2 GiB"));
@@ -169,8 +163,53 @@ pub unsafe extern "C" fn dragoon_ppc_memory_new(
         other => panic!("unknown dragoon_liveness value {other}"),
     };
     let margin = options.margin && check_mask == 0 && offset_mask == u32::MAX;
-    let decode = Decode { at, check_mask, check_value, offset_mask, margin, guarded, dirty, msr, liveness };
+    (Decode { at, check_mask, check_value, offset_mask, margin, guarded, dirty, msr, liveness }, slow)
+}
+
+/// An engine for PowerPC code with a checked memory window, slow-path handlers and optional dirty marks.
+///
+/// # Safety
+/// See `dragoon.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dragoon_ppc_memory_new(
+    options: *const Options,
+    registers: *const Registers,
+    estimates: *const [Compute; 2],
+    memory: *const PpcMemory,
+) -> *mut Engine {
+    let (options, r, estimates, mem) = unsafe { (&*options, &*registers, &*estimates, memory.as_ref()) };
+    let (decode, slow) = ppc_setup(options, r, mem, true);
     x64_slow(Box::new(decode), options, 0, estimates.to_vec(), slow)
+}
+
+/// An interpreted engine for PowerPC code (threaded C bytecode in non-executable data memory).
+///
+/// # Safety
+/// See `dragoon.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dragoon_ppc_interp_new(
+    options: *const Options,
+    registers: *const Registers,
+    estimates: *const [Compute; 2],
+) -> *mut Engine {
+    unsafe { dragoon_ppc_interp_memory_new(options, registers, estimates, std::ptr::null()) }
+}
+
+/// Like [`dragoon_ppc_memory_new`], using the threaded C interpreter with zero executable memory.
+///
+/// # Safety
+/// See `dragoon.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dragoon_ppc_interp_memory_new(
+    options: *const Options,
+    registers: *const Registers,
+    estimates: *const [Compute; 2],
+    memory: *const PpcMemory,
+) -> *mut Engine {
+    let (options, r, estimates, mem) = unsafe { (&*options, &*registers, &*estimates, memory.as_ref()) };
+    let (decode, slow) = ppc_setup(options, r, mem, false);
+    // Pin PowerPC r1 (stack pointer) and r3 (primary argument/return register) in host CPU registers.
+    interp_slow(Box::new(decode), options, 0, estimates.to_vec(), slow, [Some(Reg(1)), Some(Reg(3))])
 }
 
 /// A field of the condition register as four bits.

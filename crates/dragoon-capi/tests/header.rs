@@ -1841,3 +1841,221 @@ fn ppc_guarded_and_low_memory() {
         }
     }
 }
+
+/// The threaded C interpreter C API matches `dragoon_ppc_new` / `dragoon_ppc_memory_new` and uses no executable memory.
+#[test]
+fn ppc_interp_capi_matches_jit() {
+    // 1. Plain 4 GiB program with hooks, precompile, helper estimate, check and flush.
+    let run_plain = |use_interp: bool| {
+        let space = Memory::new();
+        let memory = space.0;
+        let put = |at: usize, words: &[u32]| {
+            for (i, w) in words.iter().enumerate() {
+                unsafe { memory.byte_add(at + i * 4).cast::<u32>().write_unaligned(w.to_be()) };
+            }
+        };
+        let bl = |from: u32, to: u32| 18 << 26 | to.wrapping_sub(from) & 0x3ff_fffc | 1;
+        // li r3,5; bl 3000; bl 4000; fres f1,f2; stw r3,-4(0); sc
+        put(0x1000, &[0x3860_0005, bl(0x1004, 0x3000), bl(0x1008, 0x4000), 0xec20_1030, 0x9060_fffc, 0x4400_0002]);
+        // addi r3,r3,1; blr
+        put(0x4000, &[0x3863_0001, 0x4e80_0020]);
+
+        let options = Options {
+            layout: LAYOUT,
+            user: memory,
+            fetch,
+            memory: 32 << 20,
+            threads: 1,
+            margin: false,
+            uncounted: false,
+            begin: None,
+            isolated: false,
+            liveness: 0,
+        };
+        let mut s = unsafe { std::mem::zeroed::<State>() };
+        (s.pc, s.next, s.deadline, s.reserve, s.memory) = (0x1000, u64::MAX, 1000, 1, memory.cast());
+        s.fpr[2][0] = 4.0;
+        let p = (&raw mut s).cast();
+        unsafe {
+            let made = if use_interp {
+                dragoon_ppc_interp_new(&options, &REGISTERS, &[estimate; 2])
+            } else {
+                dragoon_ppc_new(&options, &REGISTERS, &[estimate; 2])
+            };
+            let e = &*made;
+            s.table = dragoon_table(e);
+            dragoon_hook_call(e, 0x3000, double, 77 as *mut c_void);
+            dragoon_hook_stop(e, 0x4000, 9);
+            dragoon_precompile(e, [0x1000, 0x3000].as_ptr(), 2, Some(&[0; 8]));
+            dragoon_wait(e);
+            let ev1 = dragoon_run(e, p);
+            let mid = (s.pc, s.gpr[3], s.cycles);
+            dragoon_unhook(e, 0x4000);
+            let ev2 = dragoon_run(e, p);
+            let end = (s.pc, s.gpr[3], s.cycles, s.fpr[1][0].to_bits());
+            let stored = u32::from_be(memory.byte_add(0xffff_fffc).cast::<u32>().read_unaligned());
+
+            #[cfg(target_os = "linux")]
+            if use_interp {
+                let code_addr = *s.table.add(0x1000 / 4);
+                assert_ne!(code_addr, 0);
+                let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+                let line = maps
+                    .lines()
+                    .find(|l| {
+                        let Some((range, _)) = l.split_once(' ') else { return false };
+                        let Some((lo, hi)) = range.split_once('-') else { return false };
+                        let lo = u64::from_str_radix(lo, 16).unwrap_or(0);
+                        let hi = u64::from_str_radix(hi, 16).unwrap_or(0);
+                        (lo..hi).contains(&code_addr)
+                    })
+                    .expect("interpreter bytecode mapping found in /proc/self/maps");
+                let perms = line.split_whitespace().nth(1).unwrap();
+                assert!(!perms.contains('x'), "interpreter bytecode mapping must not be executable: {line}");
+            }
+
+            // Self-modifying check + flush.
+            put(0x1000, &[0x3860_0006]);
+            assert_eq!(dragoon_check(e, 0x1000, 4), 1);
+            dragoon_flush(e);
+            s.pc = 0x1000;
+            let ev3 = dragoon_run(e, p);
+            let after_flush = (s.pc, s.gpr[3]);
+            dragoon_free(made);
+            (ev1, mid, ev2, end, stored, ev3, after_flush)
+        }
+    };
+
+    assert_eq!(run_plain(true), run_plain(false));
+
+    // 2. Checked memory window with slow load/store, fast store, write-gather pipe, and dirty marks.
+    #[repr(C)]
+    struct PipeState {
+        inner: State,
+        pipe_cur: *mut u8,
+        pipe_end: *mut u8,
+        dirty: [u8; 0x101],
+    }
+    struct User {
+        ram: Vec<u8>,
+        events: Vec<(u8, u64, u64, u32, bool)>,
+    }
+    unsafe extern "C" fn fetch_u(user: *mut c_void, pc: u64, word: *mut u32) -> bool {
+        let u = unsafe { &*user.cast::<User>() };
+        let off = pc.wrapping_sub(0x8000_0000);
+        if off + 4 > u.ram.len() as u64 {
+            return false;
+        }
+        unsafe { *word = u32::from_be(u.ram.as_ptr().add(off as usize).cast::<u32>().read_unaligned()) };
+        true
+    }
+    unsafe extern "C" fn slow_ld(user: *mut c_void, _: *mut u8, addr: u64, bytes: u32, big: bool) -> SlowLoaded {
+        let u = unsafe { &mut *user.cast::<User>() };
+        let val = 0xabcd_0000 | (addr & 0xffff);
+        u.events.push((0, addr, val, bytes, big));
+        SlowLoaded { value: val, leave: false }
+    }
+    unsafe extern "C" fn slow_st(user: *mut c_void, _: *mut u8, addr: u64, val: u64, bytes: u32, big: bool) -> bool {
+        let u = unsafe { &mut *user.cast::<User>() };
+        u.events.push((1, addr, val, bytes, big));
+        false
+    }
+    unsafe extern "C" fn fast_st(user: usize, addr: u64, val: u64, acc: u32) -> u64 {
+        let u = unsafe { &mut *(user as *mut User) };
+        if addr == 0xcc00_4004 {
+            u.events.push((2, addr, val, acc & 0xff, (acc & 0x100) != 0));
+            0
+        } else {
+            1
+        }
+    }
+
+    let run_checked = |use_interp: bool| {
+        let mut user = Box::new(User { ram: vec![0u8; 0x1_0000], events: vec![] });
+        let put = |ram: &mut [u8], at: usize, words: &[u32]| {
+            for (i, w) in words.iter().enumerate() {
+                ram[at + i * 4..at + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            }
+        };
+        // stw r3, 0x2000(r1); lwz r4, 0(r5); stw r4, 0(r6); stw r4, 0(r7); sc
+        // r1 = 0x8000_0000 (RAM), r5 = 0xcc00_1234 (slow_ld), r6 = 0xcc00_8000 (pipe), r7 = 0xcc00_4004 (fast_st)
+        put(&mut user.ram, 0x1000, &[0x9061_2000, 0x8085_0000, 0x9086_0000, 0x9087_0000, 0x4400_0002]);
+        let mut pipe_buf = [0u8; 64];
+        let mut st = unsafe { std::mem::zeroed::<PipeState>() };
+        st.inner.pc = 0x8000_1000;
+        st.inner.next = u64::MAX;
+        st.inner.deadline = 1000;
+        st.inner.reserve = 1;
+        st.inner.memory = user.ram.as_mut_ptr();
+        st.inner.gpr[1] = 0x8000_0000;
+        st.inner.gpr[3] = 0x1122_3344;
+        st.inner.gpr[5] = 0xcc00_1234;
+        st.inner.gpr[6] = 0xcc00_8000;
+        st.inner.gpr[7] = 0xcc00_4004;
+        st.pipe_cur = pipe_buf.as_mut_ptr();
+        st.pipe_end = unsafe { pipe_buf.as_mut_ptr().add(32) };
+
+        let pipe = CapiPipe {
+            mask: 0xffff_f000,
+            value: 0xcc00_8000,
+            cur: offset_of!(PipeState, pipe_cur) as i32,
+            end: offset_of!(PipeState, pipe_end) as i32,
+        };
+        let dirty = Marks { table: offset_of!(PipeState, dirty) as i32, shift: 8, beyond: 7 };
+        let mem = PpcMemory {
+            check_mask: 0xffff_0000,
+            check_value: 0x8000_0000,
+            offset_mask: 0x0000_ffff,
+            load: Some(slow_ld),
+            store: Some(slow_st),
+            fast_store: Some(fast_st),
+            pipe: &pipe,
+            dirty: &dirty,
+            dirty_in_memory: false,
+            has_msr: false,
+            msr: 0,
+            has_pending: false,
+            pending: 0,
+            guarded: false,
+            low: 0,
+        };
+        let options = Options {
+            layout: LAYOUT,
+            user: (&raw mut *user).cast(),
+            fetch: fetch_u,
+            memory: 32 << 20,
+            threads: 0,
+            margin: false,
+            uncounted: false,
+            begin: None,
+            isolated: true,
+            liveness: 0,
+        };
+        unsafe {
+            let made = if use_interp {
+                dragoon_ppc_interp_memory_new(&options, &REGISTERS, &[estimate; 2], &mem)
+            } else {
+                dragoon_ppc_memory_new(&options, &REGISTERS, &[estimate; 2], &mem)
+            };
+            let e = &*made;
+            st.inner.table = dragoon_table(e);
+            let ev = dragoon_run(e, (&raw mut st).cast());
+            dragoon_free(made);
+            let pipe_written = st.pipe_cur as usize - pipe_buf.as_ptr() as usize;
+            (
+                ev,
+                st.inner.pc,
+                st.inner.cycles,
+                st.inner.gpr[4],
+                user.ram[0x2000..0x2004].to_vec(),
+                st.dirty[0x20],
+                st.dirty[0x21],
+                pipe_written,
+                pipe_buf[..pipe_written].to_vec(),
+                user.events,
+            )
+        }
+    };
+
+    assert_eq!(run_checked(true), run_checked(false));
+}

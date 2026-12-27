@@ -251,6 +251,8 @@ struct Inner {
     alone: RwLock<Alone>,
     shared: Mutex<Shared>,
     compilers: Mutex<Vec<Compiler>>,
+    /// Backends created before a piece of memory was paired with them.
+    fresh: Mutex<Vec<Box<dyn Backend + Send>>>,
     /// Whether compiled code must not be entered now, and why: [`OPEN`], [`PASSING`] or [`EMPTYING`]. Whoever closes it holds
     /// `shared`.
     closed: AtomicU8,
@@ -289,10 +291,12 @@ impl Engine {
         let table = Table::new(links);
         let layout = Layout { links: Some(Links::Direct(table.links())), ..config.layout.clone() };
         let setup = Setup { guest, layout, handlers: config.handlers.clone() };
+        let first = (config.backend)(setup.clone());
+        let executable = first.executable();
         let threads = config.threads;
         let inner = Arc::new(Inner {
             id: ID.fetch_add(1, Relaxed),
-            shared: Mutex::new(Shared::new(config.memory, links.start)),
+            shared: Mutex::new(Shared::new(config.memory, links.start, executable)),
             config,
             setup,
             decoder,
@@ -303,6 +307,7 @@ impl Engine {
             stop,
             alone: RwLock::default(),
             compilers: Mutex::default(),
+            fresh: Mutex::new(vec![first]),
             closed: AtomicU8::new(OPEN),
             slots: Mutex::default(),
             stats: Mutex::default(),

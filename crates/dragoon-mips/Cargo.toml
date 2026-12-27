@@ -11,6 +11,7 @@ dragoon-ir = { path = "../dragoon-ir" }
 
 [dev-dependencies]
 dragoon-cranelift = { path = "../dragoon-cranelift" }
+dragoon-interp = { path = "../dragoon-interp" }
 dragoon-runtime = { path = "../dragoon-runtime" }
 dragoon-testing = { path = "../dragoon-testing" }
 dragoon-x64 = { path = "../dragoon-x64" }
