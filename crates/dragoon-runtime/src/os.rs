@@ -17,7 +17,11 @@ pub enum Rights {
     Execute,
 }
 
+/// Bytes in a page (16 KiB on iOS, 4 KiB elsewhere).
+#[cfg(target_os = "ios")]
+pub const PAGE: usize = 16384;
 /// Bytes in a page.
+#[cfg(not(target_os = "ios"))]
 pub const PAGE: usize = 4096;
 /// The same for a large one.
 pub(crate) const LARGE: usize = 2 << 20;
@@ -87,7 +91,9 @@ impl Reserved {
 #[cfg(unix)]
 impl Reserved {
     fn reserve(address: usize, size: usize) -> Option<Self> {
-        let mut kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+        let mut kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        #[cfg(target_os = "linux")]
+        (kind |= libc::MAP_NORESERVE);
         if address != 0 {
             #[cfg(target_os = "linux")]
             (kind |= libc::MAP_FIXED_NOREPLACE);
@@ -112,6 +118,9 @@ unsafe fn allow(at: *mut u8, size: usize, access: Rights) -> bool {
     let access = match access {
         Rights::None => libc::PROT_NONE,
         Rights::Write => libc::PROT_READ | libc::PROT_WRITE,
+        #[cfg(target_os = "ios")]
+        Rights::Execute => unreachable!("executable memory is disallowed on iOS"),
+        #[cfg(not(target_os = "ios"))]
         Rights::Execute => libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
     };
     unsafe { libc::mprotect(at.cast(), size, access) == 0 }

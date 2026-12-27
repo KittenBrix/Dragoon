@@ -13,9 +13,17 @@
 extern "C" {
 #endif
 
-#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
+#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__)) && defined(__has_attribute)
+#if __has_attribute(preserve_none)
 #define DRAGOON_INTERP_CC __attribute__((preserve_none))
+#else
+#define DRAGOON_INTERP_CC
+#endif
+#if __has_attribute(musttail)
 #define DRAGOON_INTERP_MUSTTAIL __attribute__((musttail))
+#else
+#define DRAGOON_INTERP_MUSTTAIL
+#endif
 #else
 #define DRAGOON_INTERP_CC
 #define DRAGOON_INTERP_MUSTTAIL
