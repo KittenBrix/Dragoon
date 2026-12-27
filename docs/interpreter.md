@@ -68,14 +68,35 @@ bytecode into read-write data memory (`Backend::executable() == false`).
 
 Measured on x86-64 (pinned cores `8-15,24-31`, rollback distance 4, frames `[600, 2400)`, 3 alternating rounds of
 `dragoon-x64` JIT vs `dragoon-interp` with emulator-owned 340 2-op + 45 3-op direct chains and pure-leaf HLEs; mean
-with min–max range across rounds):
+with min–max range across rounds).
 
-| Replay | `x64` cycles | `interp` cycles | `interp / x64` | `interp` branch misses | `interp` shown / resim / update (ms) | Checksum mismatches |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `8175b1a7dd5d` | 79.86B (79.21–81.05B) | 167.41B (167.32–167.54B) | **2.096×** | 1.865B (1.861–1.868B) | 3.792 / 2.190 / 10.601 | 0 / 6,832 |
-| `9cd3ced6f809` | 88.57B (88.38–88.67B) | 181.61B (180.80–182.92B) | **2.051×** | 1.983B (1.977–1.990B) | 4.121 / 2.419 / 11.630 | 0 / 6,799 |
-| `a7126322e6c0` | 88.85B (88.66–89.18B) | 184.65B (184.49–184.75B) | **2.078×** | 2.080B (2.079–2.081B) | 4.171 / 2.476 / 11.868 | 0 / 6,799 |
-| **geometric mean** | — | — | **2.075×** | — | — | **0 / 20,430** |
+**Status against the 2.5× goal:** **not yet met on game code.** Two different measures are reported below:
+
+1. **Measured-frame simulation time (`[600, 2400)`):** reflects game execution directly. Across the three replays the
+   interpreter is **3.85×** slower than `dragoon-x64` on full rollback updates (**3.53×** on shown frames, **4.38×** on
+   resimulated frames). Resimulated frames account for ~62% of the interpreter's update time and have the largest gap,
+   making them the primary target for further work. Reaching 2.5× on updates (~7.4 ms mean) still requires ~35% speedup.
+2. **Whole-process `perf stat` user cycles:** counts the entire process from launch through exit, including boot,
+   loading, and shared non-CPU work that costs the same in both engines, so its ratio (**2.075×**) understates the
+   interpreter's overhead on game code alone.
+
+#### Frame times during measured gameplay (`[600, 2400)`)
+
+| Replay | `x64` update (ms) | `interp` update (ms) | Update ratio | Shown ratio | Resim ratio | `interp` p95 (ms) | Updates > 16.67 ms | Checksum mismatches |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `8175b1a7dd5d` | 2.744 (2.732–2.752) | 10.601 (10.594–10.617) | **3.86×** | 3.61× | 4.33× | 14.09 (14.07–14.12) | 0.54% (0.44–0.61%) | 0 / 6,832 |
+| `9cd3ced6f809` | 3.014 (3.007–3.027) | 11.630 (11.626–11.634) | **3.86×** | 3.52× | 4.37× | 15.36 (15.34–15.41) | 2.70% (2.67–2.72%) | 0 / 6,799 |
+| `a7126322e6c0` | 3.090 (3.086–3.097) | 11.868 (11.865–11.871) | **3.84×** | 3.46× | 4.44× | 16.87 (16.81–16.95) | 5.59% (5.44–5.72%) | 0 / 6,799 |
+| **geometric mean** | — | — | **3.85×** | **3.53×** | **4.38×** | — | — | **0 / 20,430** |
+
+#### Whole-process `perf stat` counters (includes boot and shared work)
+
+| Replay | `x64` cycles | `interp` cycles | Whole-process ratio | `interp` branch misses | `interp` shown / resim (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `8175b1a7dd5d` | 79.86B (79.21–81.05B) | 167.41B (167.32–167.54B) | 2.096× | 1.865B (1.861–1.868B) | 3.792 / 2.190 |
+| `9cd3ced6f809` | 88.57B (88.38–88.67B) | 181.61B (180.80–182.92B) | 2.051× | 1.983B (1.977–1.990B) | 4.121 / 2.419 |
+| `a7126322e6c0` | 88.85B (88.66–89.18B) | 184.65B (184.49–184.75B) | 2.078× | 2.080B (2.079–2.081B) | 4.171 / 2.476 |
+| **geometric mean** | — | — | 2.075× | — | — |
 
 ### Microbenchmarks (16 alternating layouts, baseline before direct shadowing & emulator chains)
 
@@ -124,8 +145,8 @@ Compile time (727 regions, 350,872 IR insts, median of 16): `best` 286.4 ms (2.8
 - **Indirect branch prediction dominates large code:** without emulator-supplied direct chains, indirect dispatch across
   large game code overflows the CPU's indirect branch predictor (~2.9B branch misses on the Project+ replay). Plugging
   in 340 2-op + 45 3-op direct chains from the emulator via `CustomChain` (`DRAGOON_INTERP_CHAIN_TO`) cuts branch misses
-  by 36% (to ~1.86B) and brings full-game cycles down to **2.075×** of `dragoon-x64` JIT across 3 ranked replays with
-  zero game knowledge inside Dragoon.
+  by 36% (to ~1.86B) and reduces full-update time by ~18% (from 12.88 ms to 10.60 ms on `8175b1a7dd5d`) with zero game
+  knowledge inside Dragoon.
 - **Apple Silicon (M1–M4) vs x86-64:** x86-64 hides much of what `acc_i`/`acc_f` forwarding and pinned registers save
   because store-to-load forwarding takes ~1 cycle on Zen vs 6.4 cycles on M1
   ([Ertl](https://www.complang.tuwien.ac.at/anton/memdep/)). Cross-compilation with `clang --target=aarch64-apple-ios

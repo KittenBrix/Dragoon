@@ -157,6 +157,9 @@ struct Lowerer<'a> {
     hoisted_tick: Vec<u32>,
     /// `(word_pos, raw_op_id)` emitted since the last block/label boundary (for direct chaining).
     block_ops: Vec<(usize, u16)>,
+    /// True when a sound upper bound on total region words fits in `i16`, so 16-bit relative
+    /// branch/jump/cold-stub fixups (`Hi16`/`Hi16W2`/`Lo16`) can never overflow or panic.
+    i16_jumps_safe: bool,
 }
 
 impl<'a> Lowerer<'a> {
@@ -191,7 +194,37 @@ impl<'a> Lowerer<'a> {
             pred_count: vec![0; nb],
             hoisted_tick: vec![0; nb],
             block_ops: Vec::new(),
+            i16_jumps_safe: true,
         }
+    }
+
+    fn compute_i16_jumps_safe(&mut self) {
+        let mut bound = 0usize;
+        for data in &self.f.blocks {
+            bound = bound.saturating_add(10);
+            for e in data.term.edges() {
+                bound = bound.saturating_add(e.args.len().saturating_mul(2));
+            }
+            for &v in &data.insts {
+                let idx = v.0 as usize;
+                if !self.scratch.needed[idx] || self.scratch.cold_only[idx] || self.scratch.elided_cast[idx] {
+                    continue;
+                }
+                match self.f.inst(v).op {
+                    IrOp::Const(_) | IrOp::Assumed(_) | IrOp::Param | IrOp::Vector(_) => {}
+                    IrOp::Sync { exit } => {
+                        bound = bound.saturating_add(self.f.snap(exit).1.len().saturating_mul(2).saturating_add(2));
+                    }
+                    IrOp::Call { exit, .. } => {
+                        bound = bound.saturating_add(self.f.snap(exit).1.len().saturating_mul(2).saturating_add(10));
+                    }
+                    _ => {
+                        bound = bound.saturating_add(8);
+                    }
+                }
+            }
+        }
+        self.i16_jumps_safe = bound <= i16::MAX as usize;
     }
 
     fn run(&mut self) -> Lowered {
@@ -199,6 +232,7 @@ impl<'a> Lowerer<'a> {
         self.compute_needed_and_uses();
         self.schedule_blocks();
         self.allocate_locs();
+        self.compute_i16_jumps_safe();
 
         // Mark entry blocks and count block predecessors.
         match &self.f.blocks[0].term {
@@ -2231,7 +2265,8 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
-            if end_idx > 0
+            if self.i16_jumps_safe
+                && end_idx > 0
                 && let Term::Branch(cond, ..) = term
                 && *cond == insts[end_idx - 1]
                 && self.is_single_use(*cond)
@@ -2413,7 +2448,7 @@ impl<'a> Lowerer<'a> {
         if let Some(sync_snap) = fused_sync_jmp {
             let Term::Jump(edge) = term else { unreachable!() };
             let to = edge.to.0 as usize;
-            match self.emit_sync_deferred(sync_snap, true, true, false, true) {
+            match self.emit_sync_deferred(sync_snap, true, true, false, self.i16_jumps_safe) {
                 DeferredSync::Pin(pidx, slot) => {
                     let op = if pidx == 0 { Op::MovVToP0Jmp } else { Op::MovVToP1Jmp };
                     let at = self.code.len();
@@ -2839,7 +2874,8 @@ impl<'a> Lowerer<'a> {
         }
 
         // Check(Ask::Address) + Fast Unmasked Load(32be or 8u) on Space 0 (1-compare check, 0 frame loads)!
-        if self.setup.space0_unmasked_32
+        if self.i16_jumps_safe
+            && self.setup.space0_unmasked_32
             && let (
                 IrOp::Check { space: sp0, base: b0, lo: lo0, hi: hi0, align: a0, ask: Ask::Address, exit: e0 },
                 IrOp::Load { acc, base: b1, offset: off1, known: k1, .. },
@@ -3569,8 +3605,9 @@ impl<'a> Lowerer<'a> {
         }
 
         // Cmp32(Eq/Ne, a, imm16) + Guard(v0) -> FusedGuardCmp32{Eq,Ne}Vi
-        if let (IrOp::Cmp(op @ (Cmp::Eq | Cmp::Ne), a, b), IrOp::Guard { cond, exit }) =
-            (self.f.inst(v0).op, self.f.inst(v1).op)
+        if self.i16_jumps_safe
+            && let (IrOp::Cmp(op @ (Cmp::Eq | Cmp::Ne), a, b), IrOp::Guard { cond, exit }) =
+                (self.f.inst(v0).op, self.f.inst(v1).op)
             && cond == v0
             && self.f.inst(a).ty == Some(Type::I32)
             && let Some((x, imm)) = self.const_val(b).map(|k| (a, k)).or_else(|| self.const_val(a).map(|k| (b, k)))
@@ -5798,17 +5835,17 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        // 1-word Known::Address dirty stores for unmasked 32-bit Space 0 (no protect, dirty.shift >= 3):
-        // Address check already passed via preceding Check, so zero ColdExit and zero branches!
-        if known == Known::Address
-            && acc.space.0 == 0
+        // 1-word Known::Address dirty stores for unmasked non-mirrored 32-bit Space 0
+        // (no protect, dirty.shift >= 3, beyond == 0, biased dirty pointer -> zero stack spills).
+        let fast_dirty_unm = acc.space.0 == 0
             && self.setup.space0_unmasked_32
             && !s.guarded
             && s.protect.is_none()
-            && s.dirty.is_some_and(|d| d.shift >= 3)
+            && (s.offset_mask as u32) == !(s.check_mask as u32)
+            && s.dirty.is_some_and(|d| d.shift >= 3 && d.beyond == 0 && (s.check_value & ((1u64 << d.shift) - 1)) == 0)
             && acc.bytes <= 8
-            && (acc.bytes == 1 || acc.big)
-        {
+            && (acc.bytes == 1 || acc.big);
+        if known == Known::Address && fast_dirty_unm {
             let bl = self.scratch.locs[base.0 as usize];
             if self.live_acc_f == Some(value) && matches!(acc.bytes, 4 | 8) && matches!(bl, VLoc::VReg(_)) {
                 let iop = if acc.bytes == 8 { Op::St64beDirtyVF } else { Op::St32beDirtyVF };
@@ -5853,13 +5890,15 @@ impl<'a> Lowerer<'a> {
         }
 
         // Inline preserve_none checked fast stores for Space 0 (unmasked 32-bit, open masked, or HostWords):
-        // handles 99.99% fast path (check + protect + dirty + store) with ZERO C call!
-        let use_unm_chk = acc.space.0 == 0
+        // handles 99.99% fast path (check + dirty + store, or check + store when dirty is None) with 0 stack spills!
+        let use_unm_chk = fast_dirty_unm && s.unaligned;
+        let use_unm_chk_clean = !use_unm_chk
+            && acc.space.0 == 0
             && self.setup.space0_unmasked_32
             && !s.guarded
             && s.unaligned
-            && s.protect.is_none_or(|p| p.shift >= 3)
-            && s.dirty.is_none_or(|d| d.shift >= 3)
+            && s.protect.is_none()
+            && s.dirty.is_none()
             && acc.bytes <= 8
             && (acc.bytes == 1 || acc.big);
         let use_mask_chk = acc.space.0 == 0
@@ -5956,6 +5995,23 @@ impl<'a> Lowerer<'a> {
                 2 => Op::St16beChk,
                 4 => Op::St32beChk,
                 8 => Op::St64beChk,
+                _ => unreachable!(),
+            };
+            self.push_op(enc(iop, sv, sb, offset as u32));
+            let p = self.code.len();
+            self.code.push(0);
+            self.cold_patches.push((p, cold_idx));
+            return;
+        }
+
+        if use_unm_chk_clean {
+            let sb = self.ensure_vreg(base, SCRATCH_S0);
+            let sv = self.ensure_vreg(value, SCRATCH_S1);
+            let iop = match acc.bytes {
+                1 => Op::St8ChkClean,
+                2 => Op::St16beChkClean,
+                4 => Op::St32beChkClean,
+                8 => Op::St64beChkClean,
                 _ => unreachable!(),
             };
             self.push_op(enc(iop, sv, sb, offset as u32));
@@ -6126,7 +6182,7 @@ impl<'a> Lowerer<'a> {
         let (scalar_seq, scalar_other, vec_seq, vec_other) = self.plan_edge_moves(edge);
         let no_other = scalar_other.is_empty() && vec_seq.is_empty() && vec_other.is_empty();
 
-        if no_other && scalar_seq.is_empty() && pending_tick <= 255 {
+        if self.i16_jumps_safe && no_other && scalar_seq.is_empty() && pending_tick <= 255 {
             // Single fused `POLL_TICK_JMP` instruction!
             let op = if !self.setup.setup.layout.counts {
                 Op::PollUncountedJmp
@@ -6142,7 +6198,11 @@ impl<'a> Lowerer<'a> {
             return;
         }
 
-        if no_other && scalar_seq.len() == 1 && (!self.setup.setup.layout.counts || pending_tick <= 255) {
+        if self.i16_jumps_safe
+            && no_other
+            && scalar_seq.len() == 1
+            && (!self.setup.setup.layout.counts || pending_tick <= 255)
+        {
             let (d0, s0) = scalar_seq[0];
             let op = if !self.setup.setup.layout.counts {
                 Op::PollUncountedMov1Jmp
@@ -6160,7 +6220,11 @@ impl<'a> Lowerer<'a> {
             return;
         }
 
-        if no_other && scalar_seq.len() == 2 && (!self.setup.setup.layout.counts || pending_tick <= 255) {
+        if self.i16_jumps_safe
+            && no_other
+            && scalar_seq.len() == 2
+            && (!self.setup.setup.layout.counts || pending_tick <= 255)
+        {
             let (d0, s0) = scalar_seq[0];
             let (d1, s1) = scalar_seq[1];
             let op = if !self.setup.setup.layout.counts {
@@ -6838,7 +6902,7 @@ impl<'a> Lowerer<'a> {
         let (emitted_scalar, scalar_other, emitted_vec, vec_other) = self.plan_edge_moves(edge);
         let no_tail = scalar_other.is_empty() && emitted_vec.is_empty() && vec_other.is_empty();
 
-        if no_tail && !emitted_scalar.is_empty() {
+        if self.i16_jumps_safe && no_tail && !emitted_scalar.is_empty() {
             let mut i = 0;
             // Emit all moves except the final 1 or 2 (which fuse with Jmp!).
             while i + 2 < emitted_scalar.len() {

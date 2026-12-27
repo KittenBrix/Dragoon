@@ -660,6 +660,110 @@ DI_HANDLER(select_a) {
 /* Floating-Point Scalar (First NaN rule hot paths + Signaling NaN paths)    */
 /* ========================================================================= */
 
+#if defined(__aarch64__)
+#define DEF_FP32_BIN(name, expr)                                                                       \
+    static DRAGOON_INTERP_CC DRAGOON_INTERP_COLD uint64_t cold_##name##32_vv_v(DRAGOON_INTERP_PARAMS) {\
+        uint32_t ua = (uint32_t)vregs[di_b(insn)], ub = (uint32_t)vregs[di_c(insn)];                   \
+        float a = di_u32_to_f32(ua), b = di_u32_to_f32(ub);                                            \
+        uint32_t u = di_fix_nan32(0, ua, ub, di_f32_to_u32(expr));                                     \
+        vregs[di_a(insn)] = u;                                                                         \
+        acc_f = di_u64_to_f64((uint64_t)u);                                                            \
+        DRAGOON_INTERP_NEXT();                                                                         \
+    }                                                                                                  \
+    DI_HANDLER(name##32_vv_v) {                                                                        \
+        float a = di_rd_f32(&vregs[di_b(insn)]), b = di_rd_f32(&vregs[di_c(insn)]);                    \
+        float r = (expr);                                                                              \
+        if (DRAGOON_INTERP_UNLIKELY(r != r)) {                                                         \
+            DRAGOON_INTERP_MUSTTAIL return cold_##name##32_vv_v(DRAGOON_INTERP_ARGS(pc, insn));        \
+        }                                                                                              \
+        double d = di_from_f32(r);                                                                     \
+        di_wr_f64(&vregs[di_a(insn)], d);                                                              \
+        acc_f = d;                                                                                     \
+        DRAGOON_INTERP_NEXT();                                                                         \
+    }                                                                                                  \
+    static DRAGOON_INTERP_CC DRAGOON_INTERP_COLD uint64_t cold_##name##32_vv_f(DRAGOON_INTERP_PARAMS) {\
+        uint32_t ua = (uint32_t)vregs[di_b(insn)], ub = (uint32_t)vregs[di_c(insn)];                   \
+        float a = di_u32_to_f32(ua), b = di_u32_to_f32(ub);                                            \
+        acc_f = di_u64_to_f64((uint64_t)di_fix_nan32(0, ua, ub, di_f32_to_u32(expr)));                 \
+        DRAGOON_INTERP_NEXT();                                                                         \
+    }                                                                                                  \
+    DI_HANDLER(name##32_vv_f) {                                                                        \
+        float a = di_rd_f32(&vregs[di_b(insn)]), b = di_rd_f32(&vregs[di_c(insn)]);                    \
+        float r = (expr);                                                                              \
+        if (DRAGOON_INTERP_UNLIKELY(r != r)) {                                                         \
+            DRAGOON_INTERP_MUSTTAIL return cold_##name##32_vv_f(DRAGOON_INTERP_ARGS(pc, insn));        \
+        }                                                                                              \
+        acc_f = di_from_f32(r);                                                                        \
+        DRAGOON_INTERP_NEXT();                                                                         \
+    }
+
+#define DEF_FP64_BIN(name, expr)                                                                       \
+    static DRAGOON_INTERP_CC DRAGOON_INTERP_COLD uint64_t cold_##name##64_vv_v(DRAGOON_INTERP_PARAMS) {\
+        uint64_t ua = vregs[di_b(insn)], ub = vregs[di_c(insn)];                                       \
+        double a = di_u64_to_f64(ua), b = di_u64_to_f64(ub);                                           \
+        uint64_t u = di_fix_nan64(0, ua, ub, di_f64_to_u64(expr));                                     \
+        vregs[di_a(insn)] = u;                                                                         \
+        acc_f = di_u64_to_f64(u);                                                                      \
+        DRAGOON_INTERP_NEXT();                                                                         \
+    }                                                                                                  \
+    DI_HANDLER(name##64_vv_v) {                                                                        \
+        double a = di_rd_f64(&vregs[di_b(insn)]), b = di_rd_f64(&vregs[di_c(insn)]);                   \
+        double r = (expr);                                                                             \
+        if (DRAGOON_INTERP_UNLIKELY(r != r)) {                                                         \
+            DRAGOON_INTERP_MUSTTAIL return cold_##name##64_vv_v(DRAGOON_INTERP_ARGS(pc, insn));        \
+        }                                                                                              \
+        di_wr_f64(&vregs[di_a(insn)], r);                                                              \
+        acc_f = r;                                                                                     \
+        DRAGOON_INTERP_NEXT();                                                                         \
+    }                                                                                                  \
+    static DRAGOON_INTERP_CC DRAGOON_INTERP_COLD uint64_t cold_##name##64_vv_f(DRAGOON_INTERP_PARAMS) {\
+        uint64_t ua = vregs[di_b(insn)], ub = vregs[di_c(insn)];                                       \
+        double a = di_u64_to_f64(ua), b = di_u64_to_f64(ub);                                           \
+        acc_f = di_u64_to_f64(di_fix_nan64(0, ua, ub, di_f64_to_u64(expr)));                           \
+        DRAGOON_INTERP_NEXT();                                                                         \
+    }                                                                                                  \
+    DI_HANDLER(name##64_vv_f) {                                                                        \
+        double a = di_rd_f64(&vregs[di_b(insn)]), b = di_rd_f64(&vregs[di_c(insn)]);                   \
+        double r = (expr);                                                                             \
+        if (DRAGOON_INTERP_UNLIKELY(r != r)) {                                                         \
+            DRAGOON_INTERP_MUSTTAIL return cold_##name##64_vv_f(DRAGOON_INTERP_ARGS(pc, insn));        \
+        }                                                                                              \
+        acc_f = r;                                                                                     \
+        DRAGOON_INTERP_NEXT();                                                                         \
+    }
+
+#define DEF_FP32_FVF(name, op)                                                                         \
+    static DRAGOON_INTERP_CC DRAGOON_INTERP_COLD uint64_t cold_##name##32_fv_f(DRAGOON_INTERP_PARAMS) {\
+        uint32_t ua = (uint32_t)di_f64_to_u64(acc_f), ub = (uint32_t)vregs[di_b(insn)];                \
+        uint32_t u = di_fix_nan32(0, ua, ub, di_f32_to_u32(di_u32_to_f32(ua) op di_u32_to_f32(ub)));   \
+        acc_f = di_u64_to_f64((uint64_t)u);                                                            \
+        DRAGOON_INTERP_NEXT();                                                                         \
+    }                                                                                                  \
+    DI_HANDLER(name##32_fv_f) {                                                                        \
+        float a = di_acc_f32(acc_f), b = di_rd_f32(&vregs[di_b(insn)]);                                \
+        float r = a op b;                                                                              \
+        if (DRAGOON_INTERP_UNLIKELY(r != r)) {                                                         \
+            DRAGOON_INTERP_MUSTTAIL return cold_##name##32_fv_f(DRAGOON_INTERP_ARGS(pc, insn));        \
+        }                                                                                              \
+        acc_f = di_from_f32(r);                                                                        \
+        DRAGOON_INTERP_NEXT();                                                                         \
+    }
+
+#define DEF_FP64_FVF(name, op)                                                                         \
+    static DRAGOON_INTERP_CC DRAGOON_INTERP_COLD uint64_t cold_##name##64_fv_f(DRAGOON_INTERP_PARAMS) {\
+        uint64_t ua = di_f64_to_u64(acc_f), ub = vregs[di_b(insn)];                                    \
+        acc_f = di_u64_to_f64(di_fix_nan64(0, ua, ub, di_f64_to_u64(acc_f op di_u64_to_f64(ub))));     \
+        DRAGOON_INTERP_NEXT();                                                                         \
+    }                                                                                                  \
+    DI_HANDLER(name##64_fv_f) {                                                                        \
+        double r = acc_f op di_rd_f64(&vregs[di_b(insn)]);                                             \
+        if (DRAGOON_INTERP_UNLIKELY(r != r)) {                                                         \
+            DRAGOON_INTERP_MUSTTAIL return cold_##name##64_fv_f(DRAGOON_INTERP_ARGS(pc, insn));        \
+        }                                                                                              \
+        acc_f = r;                                                                                     \
+        DRAGOON_INTERP_NEXT();                                                                         \
+    }
+#else
 #define DEF_FP32_BIN(name, expr)                                                                       \
     DI_HANDLER(name##32_vv_v) {                                                                        \
         uint32_t ua = (uint32_t)vregs[di_b(insn)], ub = (uint32_t)vregs[di_c(insn)];                   \
@@ -694,50 +798,37 @@ DI_HANDLER(select_a) {
         DRAGOON_INTERP_NEXT();                                                                         \
     }
 
+#define DEF_FP32_FVF(name, op)                                                                         \
+    DI_HANDLER(name##32_fv_f) {                                                                        \
+        uint32_t ua = (uint32_t)di_f64_to_u64(acc_f), ub = (uint32_t)vregs[di_b(insn)];                \
+        uint32_t u = fp_nan32_first(ua, ub, di_f32_to_u32(di_u32_to_f32(ua) op di_u32_to_f32(ub)));    \
+        acc_f = di_u64_to_f64((uint64_t)u);                                                            \
+        DRAGOON_INTERP_NEXT();                                                                         \
+    }
+
+#define DEF_FP64_FVF(name, op)                                                                         \
+    DI_HANDLER(name##64_fv_f) {                                                                        \
+        uint64_t ua = di_f64_to_u64(acc_f), ub = vregs[di_b(insn)];                                    \
+        uint64_t u = fp_nan64_first(ua, ub, di_f64_to_u64(acc_f op di_u64_to_f64(ub)));                \
+        acc_f = di_u64_to_f64(u);                                                                      \
+        DRAGOON_INTERP_NEXT();                                                                         \
+    }
+#endif
+
 DEF_FP32_BIN(fadd, a + b)
-DI_HANDLER(fadd32_fv_f) {
-    uint32_t ua = (uint32_t)di_f64_to_u64(acc_f), ub = (uint32_t)vregs[di_b(insn)];
-    uint32_t u = fp_nan32_first(ua, ub, di_f32_to_u32(di_u32_to_f32(ua) + di_u32_to_f32(ub)));
-    acc_f = di_u64_to_f64((uint64_t)u);
-    DRAGOON_INTERP_NEXT();
-}
+DEF_FP32_FVF(fadd, +)
 DEF_FP32_BIN(fsub, a - b)
-DI_HANDLER(fsub32_fv_f) {
-    uint32_t ua = (uint32_t)di_f64_to_u64(acc_f), ub = (uint32_t)vregs[di_b(insn)];
-    uint32_t u = fp_nan32_first(ua, ub, di_f32_to_u32(di_u32_to_f32(ua) - di_u32_to_f32(ub)));
-    acc_f = di_u64_to_f64((uint64_t)u);
-    DRAGOON_INTERP_NEXT();
-}
+DEF_FP32_FVF(fsub, -)
 DEF_FP32_BIN(fmul, a * b)
-DI_HANDLER(fmul32_fv_f) {
-    uint32_t ua = (uint32_t)di_f64_to_u64(acc_f), ub = (uint32_t)vregs[di_b(insn)];
-    uint32_t u = fp_nan32_first(ua, ub, di_f32_to_u32(di_u32_to_f32(ua) * di_u32_to_f32(ub)));
-    acc_f = di_u64_to_f64((uint64_t)u);
-    DRAGOON_INTERP_NEXT();
-}
+DEF_FP32_FVF(fmul, *)
 DEF_FP32_BIN(fdiv, a / b)
 
 DEF_FP64_BIN(fadd, a + b)
-DI_HANDLER(fadd64_fv_f) {
-    uint64_t ua = di_f64_to_u64(acc_f), ub = vregs[di_b(insn)];
-    uint64_t u = fp_nan64_first(ua, ub, di_f64_to_u64(acc_f + di_u64_to_f64(ub)));
-    acc_f = di_u64_to_f64(u);
-    DRAGOON_INTERP_NEXT();
-}
+DEF_FP64_FVF(fadd, +)
 DEF_FP64_BIN(fsub, a - b)
-DI_HANDLER(fsub64_fv_f) {
-    uint64_t ua = di_f64_to_u64(acc_f), ub = vregs[di_b(insn)];
-    uint64_t u = fp_nan64_first(ua, ub, di_f64_to_u64(acc_f - di_u64_to_f64(ub)));
-    acc_f = di_u64_to_f64(u);
-    DRAGOON_INTERP_NEXT();
-}
+DEF_FP64_FVF(fsub, -)
 DEF_FP64_BIN(fmul, a * b)
-DI_HANDLER(fmul64_fv_f) {
-    uint64_t ua = di_f64_to_u64(acc_f), ub = vregs[di_b(insn)];
-    uint64_t u = fp_nan64_first(ua, ub, di_f64_to_u64(acc_f * di_u64_to_f64(ub)));
-    acc_f = di_u64_to_f64(u);
-    DRAGOON_INTERP_NEXT();
-}
+DEF_FP64_FVF(fmul, *)
 DEF_FP64_BIN(fdiv, a / b)
 
 DI_HANDLER(fsqrt32_v) {
@@ -1348,18 +1439,15 @@ DEF_LD_UNM_CHK(ld32be_chk_f, vregs[di_b(insn)], acc_f = di_u64_to_f64((uint64_t)
 DEF_LD_UNM_CHK(ld64be_chk, vregs[di_b(insn)], vregs[di_a(insn)] = acc_i = di_bswap64(di_rd64(ram + addr)))
 DEF_LD_UNM_CHK(ld64be_chk_f, vregs[di_b(insn)], acc_f = di_u64_to_f64(di_bswap64(di_rd64(ram + addr))))
 
-/* 1-word Known::Tables dirty stores (unmasked/biased 32-bit Space 0, no protect, dirty.shift >= 3). */
+/* 1-word Known::Address dirty stores (unmasked 32-bit Space 0, no protect, dirty.shift >= 3, beyond == 0,
+ * non-mirrored offset_mask == ~check_mask, biased dirty table pointer + dedicated shift byte -> zero stack spills). */
 #define DI_MARK_DIRTY_INLINE(f, addr, nbytes)                                                                          \
     do {                                                                                                               \
-        uint32_t _at = (addr) & (uint32_t)(f)->s0_offset_mask;                                                         \
-        uint64_t _ti = (f)->s0_tbl_info;                                                                               \
-        uint32_t _ds = (uint32_t)((_ti >> 8) & 0xffu);                                                                 \
-        uint8_t *_dp = (f)->s0_dirty_ptr;                                                                              \
-        _dp[_at >> _ds] = 1;                                                                                           \
+        uint32_t _ds = (uint32_t)(f)->s0_dirty_shift;                                                                  \
+        uintptr_t _db = (f)->s0_dirty_biased;                                                                          \
+        *(uint8_t *)(_db + (uintptr_t)((addr) >> _ds)) = 1;                                                            \
         if ((nbytes) > 1u) {                                                                                           \
-            uint32_t _by = (uint32_t)((_ti >> 16) & 0xffffu);                                                          \
-            uint32_t _delta = ((nbytes) - 1u > _by) ? ((nbytes) - 1u - _by) : 0u;                                      \
-            _dp[((uint64_t)_at + _delta) >> _ds] = 1;                                                                  \
+            *(uint8_t *)(_db + (uintptr_t)(((uint64_t)(addr) + ((nbytes) - 1u)) >> _ds)) = 1;                          \
         }                                                                                                              \
     } while (0)
 
@@ -1384,7 +1472,7 @@ DEF_ST_DIRTY(st32be_dirty_v_f, vregs[di_b(insn)], 4u, di_wr32(ram + addr, di_bsw
 DEF_ST_DIRTY(st64be_dirty_v_v, vregs[di_b(insn)], 8u, di_wr64(ram + addr, di_bswap64(vregs[di_a(insn)])))
 DEF_ST_DIRTY(st64be_dirty_v_f, vregs[di_b(insn)], 8u, di_wr64(ram + addr, di_bswap64(di_f64_to_u64(acc_f))))
 
-/* Inline checked Space 0 stores (unmasked/biased 32-bit addr). */
+/* Inline checked Space 0 stores (unmasked 32-bit addr, no protect, dirty.shift >= 3, beyond == 0, non-mirrored). */
 #define DEF_ST_UNM_CHK(name, base_expr, nbytes, write_stmt)                                                            \
     DI_HANDLER(name) {                                                                                                 \
         const DragoonInterpFrame *f = di_frame(vregs);                                                                 \
@@ -1393,26 +1481,7 @@ DEF_ST_DIRTY(st64be_dirty_v_f, vregs[di_b(insn)], 8u, di_wr64(ram + addr, di_bsw
         if (DRAGOON_INTERP_UNLIKELY((addr & (uint32_t)f->s0_check_mask) != (uint32_t)f->s0_check_value)) {             \
             DRAGOON_INTERP_MUSTTAIL return cold_store_tail(DRAGOON_INTERP_ARGS(pc, insn));                             \
         }                                                                                                              \
-        uint32_t at = addr & (uint32_t)f->s0_offset_mask;                                                              \
-        uint8_t *prot = f->s0_prot_ptr;                                                                                \
-        if (DRAGOON_INTERP_UNLIKELY(prot != NULL)) {                                                                   \
-            uint32_t pshift = (uint32_t)(f->s0_tbl_info & 0xffu);                                                      \
-            uint8_t hit = prot[at >> pshift] | prot[((uint64_t)at + (nbytes) - 1u) >> pshift];                         \
-            if (DRAGOON_INTERP_UNLIKELY(hit != 0)) {                                                                   \
-                DRAGOON_INTERP_MUSTTAIL return cold_store_tail(DRAGOON_INTERP_ARGS(pc, insn));                         \
-            }                                                                                                          \
-        }                                                                                                              \
-        uint8_t *dirty = f->s0_dirty_ptr;                                                                              \
-        if (DRAGOON_INTERP_LIKELY(dirty != NULL)) {                                                                    \
-            uint64_t ti = f->s0_tbl_info;                                                                              \
-            uint32_t dshift = (uint32_t)((ti >> 8) & 0xffu);                                                           \
-            dirty[at >> dshift] = 1;                                                                                   \
-            if ((nbytes) > 1u) {                                                                                       \
-                uint32_t beyond = (uint32_t)((ti >> 16) & 0xffffu);                                                    \
-                uint32_t delta = ((nbytes) - 1u > beyond) ? ((nbytes) - 1u - beyond) : 0u;                             \
-                dirty[((uint64_t)at + delta) >> dshift] = 1;                                                           \
-            }                                                                                                          \
-        }                                                                                                              \
+        DI_MARK_DIRTY_INLINE(f, addr, nbytes);                                                                         \
         write_stmt;                                                                                                    \
         DRAGOON_INTERP_NEXT();                                                                                         \
     }
@@ -1427,6 +1496,24 @@ DEF_ST_UNM_CHK(st32be_chk_p0_a, pin0, 4u, di_wr32(ram + addr, di_bswap32((uint32
 DEF_ST_UNM_CHK(st32be_chk_f, vregs[di_b(insn)], 4u, di_wr32(ram + addr, di_bswap32((uint32_t)di_f64_to_u64(acc_f))))
 DEF_ST_UNM_CHK(st64be_chk, vregs[di_b(insn)], 8u, di_wr64(ram + addr, di_bswap64(vregs[di_a(insn)])))
 DEF_ST_UNM_CHK(st64be_chk_f, vregs[di_b(insn)], 8u, di_wr64(ram + addr, di_bswap64(di_f64_to_u64(acc_f))))
+
+/* Inline checked Space 0 stores with no protect and no dirty table (0 table overhead, 0 stack spills). */
+#define DEF_ST_UNM_CHK_CLEAN(name, write_stmt)                                                                         \
+    DI_HANDLER(name) {                                                                                                 \
+        const DragoonInterpFrame *f = di_frame(vregs);                                                                 \
+        uint32_t addr = (uint32_t)vregs[di_b(insn)] + (uint32_t)di_imm32(insn);                                        \
+        pc += 1;                                                                                                       \
+        if (DRAGOON_INTERP_UNLIKELY((addr & (uint32_t)f->s0_check_mask) != (uint32_t)f->s0_check_value)) {             \
+            DRAGOON_INTERP_MUSTTAIL return cold_store_tail(DRAGOON_INTERP_ARGS(pc, insn));                             \
+        }                                                                                                              \
+        write_stmt;                                                                                                    \
+        DRAGOON_INTERP_NEXT();                                                                                         \
+    }
+
+DEF_ST_UNM_CHK_CLEAN(st8_chk_clean, ram[addr] = (uint8_t)vregs[di_a(insn)])
+DEF_ST_UNM_CHK_CLEAN(st16be_chk_clean, di_wr16(ram + addr, di_bswap16((uint16_t)vregs[di_a(insn)])))
+DEF_ST_UNM_CHK_CLEAN(st32be_chk_clean, di_wr32(ram + addr, di_bswap32((uint32_t)vregs[di_a(insn)])))
+DEF_ST_UNM_CHK_CLEAN(st64be_chk_clean, di_wr64(ram + addr, di_bswap64(vregs[di_a(insn)])))
 
 #define DEF_LD_HW_CHK(name, align_m1, read_expr)                                                                       \
     DI_HANDLER(name) {                                                                                                 \
@@ -2744,6 +2831,10 @@ static const dragoon_interp_handler_t BASE_TABLE[DI_OP_BASE_COUNT] = {
     [DI_OP_CHECK_ADDR32_FAST_P0] = di_h_check_addr32_fast_p0,
     [DI_OP_FUSED_CHECK_ADDR32_TABLES2_V] = di_h_fused_check_addr32_tables2_v,
     [DI_OP_FUSED_CHECK_ADDR32_TABLES2_P0] = di_h_fused_check_addr32_tables2_p0,
+    [DI_OP_ST8_CHK_CLEAN] = di_h_st8_chk_clean,
+    [DI_OP_ST16BE_CHK_CLEAN] = di_h_st16be_chk_clean,
+    [DI_OP_ST32BE_CHK_CLEAN] = di_h_st32be_chk_clean,
+    [DI_OP_ST64BE_CHK_CLEAN] = di_h_st64be_chk_clean,
 };
 
 const dragoon_interp_handler_t *dragoon_interp_base_table(void) { return BASE_TABLE; }
@@ -2798,6 +2889,11 @@ size_t dragoon_interp_enter(uint8_t *state, size_t code, void *out_exit) {
         setup->space0_has_dirty
             ? s0_tbl_ptr(setup->space0_dirty_base, setup->space0_dirty_off, state, ram, setup->space0_ram_bias)
             : NULL;
+    frame.s0_dirty_shift = setup->space0_dirty_shift;
+    frame.s0_dirty_biased = setup->space0_has_dirty
+                                ? ((uintptr_t)frame.s0_dirty_ptr -
+                                   (uintptr_t)(setup->space0_check_value >> setup->space0_dirty_shift))
+                                : 0u;
     frame.s0_tbl_info = (uint64_t)setup->space0_protect_shift | ((uint64_t)setup->space0_dirty_shift << 8) |
                         ((uint64_t)setup->space0_dirty_beyond << 16) | ((uint64_t)setup->space0_has_protect << 32) |
                         ((uint64_t)setup->space0_has_dirty << 33);

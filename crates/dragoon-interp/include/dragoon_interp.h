@@ -168,6 +168,17 @@ static inline float di_u32_to_f32(uint32_t u) {
 }
 static inline float di_acc_f32(double acc_f) { return di_u32_to_f32((uint32_t)di_f64_to_u64(acc_f)); }
 static inline double di_from_f32(float f) { return di_u64_to_f64((uint64_t)di_f32_to_u32(f)); }
+static inline float di_rd_f32(const uint64_t *slot) {
+    float f;
+    __builtin_memcpy(&f, slot, 4);
+    return f;
+}
+static inline double di_rd_f64(const uint64_t *slot) {
+    double d;
+    __builtin_memcpy(&d, slot, 8);
+    return d;
+}
+static inline void di_wr_f64(uint64_t *slot, double d) { __builtin_memcpy(slot, &d, 8); }
 
 /* Unaligned host memory helpers. */
 static inline uint16_t di_rd16(const uint8_t *p) {
@@ -331,6 +342,9 @@ typedef struct DragoonInterpFrame {
     uint64_t s0_check_value;
     uint8_t *s0_prot_ptr;
     uint8_t *s0_dirty_ptr;
+    uintptr_t s0_dirty_biased; /* (uintptr_t)s0_dirty_ptr - (s0_check_value >> s0_dirty_shift) */
+    uint8_t s0_dirty_shift;    /* dedicated byte for fast dirty/checked store handlers */
+    uint8_t _s0_pad[7];
     uint64_t s0_tbl_info; /* [7:0]=prot_shift, [15:8]=dirty_shift, [31:16]=dirty_beyond, [32]=has_prot, [33]=has_dirty */
     uint64_t vregs[DRAGOON_INTERP_VREGS];
     /* 16-byte aligned inline vector slots. */

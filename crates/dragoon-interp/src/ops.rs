@@ -651,6 +651,10 @@ pub enum Op {
     CheckAddr32FastP0,
     FusedCheckAddr32Tables2V,
     FusedCheckAddr32Tables2P0,
+    St8ChkClean,
+    St16beChkClean,
+    St32beChkClean,
+    St64beChkClean,
 
     BaseCount,
 }

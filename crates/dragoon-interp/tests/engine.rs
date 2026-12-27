@@ -658,6 +658,92 @@ fn range_check_piece_boundaries() {
     assert_eq!(run(&reg_ld8, 0, 0x7fff_ffff), (Why::Check, 0));
 }
 
+/// Verifies a giant region (> 32,767 bytecode words) with Check(Address) + Load(32be) never panics on i16 fixups.
+#[test]
+fn large_region_check_load_no_i16_panic() {
+    #[repr(C)]
+    struct S {
+        r: [u32; 4],
+        ram: *mut u8,
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+    }
+    let guest = Guest {
+        regs: (0..4)
+            .map(|i| RegDesc { name: format!("r{i}"), ty: Type::I32, offset: (offset_of!(S, r) + i * 4) as u32 })
+            .collect(),
+        spaces: vec![Space {
+            name: "ram".into(),
+            addr: Type::I32,
+            check_mask: !0xffffu64,
+            check_value: 0x8000_0000,
+            offset_mask: 0xffff,
+            storage: Storage::Bytes,
+            unaligned: true,
+            margin: false,
+            guarded: false,
+            protect: None,
+            dirty: None,
+        }],
+        ..Default::default()
+    };
+    let layout = Layout {
+        cycles: offset_of!(S, cycles) as i32,
+        deadline: offset_of!(S, deadline) as i32,
+        pc: offset_of!(S, pc) as i32,
+        next: offset_of!(S, next) as i32,
+        bases: vec![offset_of!(S, ram) as i32],
+        stop: None,
+        links: None,
+        patch: false,
+        counts: true,
+        calls: None,
+    };
+    unsafe extern "C" fn load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
+        unreachable!()
+    }
+    unsafe extern "C" fn store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
+        unreachable!()
+    }
+
+    let setup =
+        Setup { guest: guest.clone(), layout: layout.clone(), handlers: Handlers { load, store, helpers: vec![] } };
+    let mut compiler = Compiler::new(setup, Tuning::default());
+    let mut mem = Memory::new_data(4 << 20);
+    let entry = compiler.entry(&mut mem);
+
+    // Emit Check(Address) + two 32-bit loads at the very start, then 35,000 live instructions
+    // so the cold stub sits well beyond i16::MAX (32,767 words).
+    let acc4 = Access { space: SpaceId(0), bytes: 4, big: true, signed: false };
+    let mut b = Builder::new(&guest, 0);
+    let base = b.read(Reg(1));
+    let l0 = b.load(acc4, Type::I32, base, 0);
+    let l1 = b.load(acc4, Type::I32, base, 4);
+    let mut acc = b.bin(Bin::Add, l0, l1);
+    for _ in 0..35_000u32 {
+        acc = b.bin_imm(Bin::Add, acc, 1);
+    }
+    b.write(Reg(2), acc);
+    b.leave(Leave::Jump);
+    let mut f = b.finish();
+    dragoon_ir::checks::merge(&guest, &mut f, &|_| false);
+    let reg = compiler.compile(&f, &mut mem);
+
+    let mut ram = vec![0u8; 0x10000];
+    ram[0..4].copy_from_slice(&10u32.to_be_bytes());
+    ram[4..8].copy_from_slice(&20u32.to_be_bytes());
+
+    let mut s = S { r: [0, 0x8000_0000, 0, 0], ram: ram.as_mut_ptr(), cycles: 0, deadline: 100, pc: 0, next: NO_NEXT };
+    assert_eq!(unsafe { entry.run(&reg, (&raw mut s).cast(), &layout) }, Why::Left(Leave::Jump));
+    assert_eq!(s.r[2], 35_030);
+
+    // Out-of-bounds must take the 32-bit cold jump cleanly and return Why::Check.
+    s.r = [0, 0x8000_fff9, 0, 0];
+    assert_eq!(unsafe { entry.run(&reg, (&raw mut s).cast(), &layout) }, Why::Check);
+}
+
 /// Verifies 2-, 4-, and 8-byte stores across a 64-byte dirty block boundary with `beyond = 0` mark BOTH blocks
 /// (covering both `Known::Address` inline dirty stores and `Known::Nothing` checked stores).
 #[test]
@@ -777,6 +863,36 @@ fn dirty_marks_cross_block_beyond_zero() {
             );
         }
     }
+
+    // Also verify non-zero `beyond = 7` does NOT falsely mark block 1 on a cross-block 4-byte store
+    // (must not pick the beyond==0 2-mark fast handler).
+    let guest_b7 = Guest {
+        spaces: vec![Space { dirty: Some(ByteMap { beyond: 7, ..dirty_map }), ..guest.spaces[0].clone() }],
+        ..guest.clone()
+    };
+    let setup_b7 =
+        Setup { guest: guest_b7.clone(), layout: layout.clone(), handlers: Handlers { load, store, helpers: vec![] } };
+    let mut comp_b7 = Compiler::new(setup_b7, Tuning::default());
+    let entry_b7 = comp_b7.entry(&mut mem);
+    let acc4 = Access { space: SpaceId(0), bytes: 4, big: true, signed: false };
+    let mut b7 = Builder::new(&guest_b7, 0);
+    let a7 = b7.read(Reg(0));
+    let v7 = b7.read(Reg(1));
+    b7.store(acc4, a7, 0, v7);
+    b7.leave(Leave::Jump);
+    let reg_b7 = comp_b7.compile(&b7.finish(), &mut mem);
+    let mut s7 = S {
+        r: [0x8000_003d, 0x1122_3344, 0, 0],
+        v64: 0,
+        ram: ram.as_mut_ptr(),
+        dirty: [0; 0x10000 >> 6],
+        cycles: 0,
+        deadline: 100,
+        pc: 0,
+        next: NO_NEXT,
+    };
+    unsafe { entry_b7.run(&reg_b7, (&raw mut s7).cast(), &layout) };
+    assert_eq!((s7.dirty[0], s7.dirty[1]), (1, 0), "beyond=7 must not mark block 1 for 4-byte crossing store");
 }
 
 /// Verifies `Check(Address) + Check(Tables)` on both sides of the two-mark limit (`<= 1 << shift` vs `> 1 << shift`).
