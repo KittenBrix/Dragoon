@@ -40,7 +40,7 @@ fn the_header_matches() {
         dragoon_pipe = CapiPipe { mask value cur end }
         dragoon_fast_window = CapiFastWindow { base len host_offset }
         dragoon_interp_chain = CapiInterpChain { first_op second_op third_op handler }
-        dragoon_interp_options = InterpOptions { fast_window chains chain_count }
+        dragoon_interp_options = InterpOptions { fast_window chains chain_count link_start link_count }
         dragoon_ppc_registers = Registers { gpr fpr cr lr ctr ca gqr reserve reserved }
         dragoon_ppc_memory = PpcMemory {
             check_mask check_value offset_mask load store fast_store pipe dirty dirty_in_memory has_msr msr has_pending pending guarded low
@@ -159,7 +159,10 @@ impl Memory {
     fn new() -> Self {
         let (size, flags) = (4 << 30, libc::PROT_READ | libc::PROT_WRITE);
         unsafe {
+            #[cfg(target_os = "linux")]
             let file = libc::memfd_create(c"guest".as_ptr(), 0);
+            #[cfg(not(target_os = "linux"))]
+            let file = libc::fileno(libc::tmpfile());
             assert!(file >= 0 && libc::ftruncate(file, size as i64) == 0);
             let kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
             let all = libc::mmap(std::ptr::null_mut(), size + 2 * MARGIN, libc::PROT_NONE, kind, -1, 0);
@@ -1973,7 +1976,7 @@ fn ppc_interp_capi_matches_jit() {
         }
     }
 
-    let run_checked = |use_interp: bool| {
+    let run_checked = |use_interp: bool, code: Option<(u32, u32)>| {
         let mut user = Box::new(User { ram: vec![0u8; 0x1_0000], events: vec![] });
         let put = |ram: &mut [u8], at: usize, words: &[u32]| {
             for (i, w) in words.iter().enumerate() {
@@ -2036,7 +2039,15 @@ fn ppc_interp_capi_matches_jit() {
         };
         unsafe {
             let made = if use_interp {
-                dragoon_ppc_interp_memory_new(&options, &REGISTERS, &[estimate; 2], &mem)
+                let (link_start, link_count) = code.unwrap_or_default();
+                let extra = InterpOptions {
+                    fast_window: std::ptr::null(),
+                    chains: std::ptr::null(),
+                    chain_count: 0,
+                    link_start,
+                    link_count,
+                };
+                dragoon_ppc_interp_memory_new_ex(&options, &REGISTERS, &[estimate; 2], &mem, &extra)
             } else {
                 dragoon_ppc_memory_new(&options, &REGISTERS, &[estimate; 2], &mem)
             };
@@ -2060,5 +2071,10 @@ fn ppc_interp_capi_matches_jit() {
         }
     };
 
-    assert_eq!(run_checked(true), run_checked(false));
+    let all = run_checked(false, None);
+    assert_eq!(run_checked(true, None), all);
+    // 3. The same with entries for the guest's code only, and with none where it is.
+    assert_eq!(run_checked(true, Some((0x8000_0000, 0x4000))), all);
+    let (event, pc, _, r4, ..) = run_checked(true, Some((0x8000_2000, 0x2000)));
+    assert_eq!((event, pc, r4), (Happened { kind: 2, reason: 0 }, 0x8000_1000, 0));
 }

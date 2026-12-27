@@ -3,18 +3,21 @@
 // It takes raw pointers from C.
 #![allow(unsafe_code)]
 
+#[cfg(target_arch = "x86_64")]
 mod arm64;
 #[cfg(windows)]
 mod heaps;
 mod ppc;
 
+#[cfg(target_arch = "x86_64")]
 pub use arm64::*;
 use dragoon_engine::{Begin, Config, Decoder, Engine, Event, Fetch, Hook, Replacement};
+use dragoon_interp::Pipe;
+use dragoon_ir::guest::{Base, ByteMap};
 use dragoon_ir::{Live, Shape};
 use dragoon_runtime::faults::Guarded;
-use dragoon_runtime::os::Sparse;
+use dragoon_runtime::os::{PAGE, Reserved, Sparse};
 use dragoon_runtime::{Direct, Exit, Handlers, Layout, Links, Loaded, Why};
-use dragoon_x64::{Compiler, Pipe, Quick, Tuning};
 pub use ppc::*;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -162,6 +165,25 @@ pub struct InterpOptions {
     pub fast_window: *const CapiFastWindow,
     pub chains: *const CapiInterpChain,
     pub chain_count: usize,
+    pub link_start: u32,
+    pub link_count: u32,
+}
+
+/// `dragoon_marks`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs, reason = "the header has them")]
+pub struct Marks {
+    pub table: i32,
+    pub shift: u32,
+    pub beyond: u32,
+}
+
+impl From<&Marks> for ByteMap {
+    fn from(m: &Marks) -> Self {
+        let (shift, beyond) = (m.shift.try_into().unwrap(), m.beyond.try_into().unwrap());
+        Self { base: Base::Zero, offset: m.table, shift, beyond }
+    }
 }
 
 /// Per-engine slow-path context for checked memory spaces.
@@ -255,6 +277,7 @@ unsafe extern "C" fn capi_slow_store(state: *mut u8, exit: *const Exit, address:
     0
 }
 
+#[cfg(target_arch = "x86_64")]
 /// An engine on this machine, for a guest whose addresses are all plain memory. Its code is in the 4 GiB from `start` on.
 fn x64(decoder: Box<dyn Decoder>, options: &Options, start: u64, helpers: Vec<Compute>) -> *mut Engine {
     x64_slow(decoder, options, start, helpers, None)
@@ -270,6 +293,7 @@ struct SlowHandlers {
     leave_on_fault: bool,
 }
 
+#[cfg(target_arch = "x86_64")]
 /// Like [`x64`], with optional slow-path load and store callbacks for checked memory spaces.
 fn x64_slow(
     decoder: Box<dyn Decoder>,
@@ -295,10 +319,10 @@ fn x64_slow(
         Some(_) => Handlers { load: capi_slow_load, store: capi_slow_store, helpers },
         None => Handlers { load: no_load, store: no_store, helpers },
     };
-    let quick = slow.as_ref().map(|s| Quick {
+    let quick = slow.as_ref().map(|s| dragoon_x64::Quick {
         user: options.user as usize,
         store: s.fast_store,
-        pipe: s.pipe,
+        pipe: s.pipe.map(|p| dragoon_x64::Pipe { mask: p.mask, value: p.value, cur: p.cur, end: p.end }),
         low: s.low,
         leave_on_fault: s.leave_on_fault,
     });
@@ -313,7 +337,9 @@ fn x64_slow(
         memory: options.memory as usize,
         threads: options.threads as usize,
         begin: options.begin,
-        backend: Box::new(move |setup| Box::new(Compiler::with(setup, Tuning { thorough_registers: true }, quick))),
+        backend: Box::new(move |setup| {
+            Box::new(dragoon_x64::Compiler::with(setup, dragoon_x64::Tuning { thorough_registers: true }, quick))
+        }),
     };
     let engine = Box::into_raw(Box::new(Engine::new(decoder, config)));
     if let Some(s) = slow {
@@ -325,18 +351,24 @@ fn x64_slow(
     engine
 }
 
-/// Like [`x64_slow`], using the threaded C interpreter backend (zero executable memory).
+/// Like `x64_slow`, using the threaded C interpreter backend (zero executable memory). `code` is where the guest's code can
+/// be: the first pc, and how many instructions there is an entry for.
 #[allow(clippy::too_many_arguments)]
 fn interp_slow(
     decoder: Box<dyn Decoder>,
     options: &Options,
-    start: u64,
+    code: (u64, u32),
     helpers: Vec<Compute>,
     slow: Option<SlowHandlers>,
     pinned: [Option<dragoon_ir::guest::Reg>; 2],
     fast_window: Option<dragoon_interp::FastWindow>,
     chains: Vec<dragoon_interp::CustomChain>,
 ) -> *mut Engine {
+    // The engine needs both and panics without: a system that gives little address space (iOS) may refuse them.
+    let sizes = [code.1 as usize * 8, options.memory as usize + (4 << 20)];
+    if sizes.map(|size| Reserved::try_new(size.next_multiple_of(PAGE))).iter().any(Option::is_none) {
+        return std::ptr::null_mut();
+    }
     let at = options.layout;
     let layout = Layout {
         cycles: at.cycles,
@@ -345,7 +377,7 @@ fn interp_slow(
         next: at.next,
         bases: decoder.guest().spaces.iter().filter(|s| !s.flat()).map(|_| at.memory).collect(),
         stop: Some(at.stop),
-        links: Some(Links::Direct(Direct { table: at.table, start, count: 1 << 30, shift: 2, twice: false })),
+        links: Some(Links::Direct(Direct { table: at.table, start: code.0, count: code.1, shift: 2, twice: false })),
         patch: true,
         counts: !options.uncounted,
         calls: (at.calls != 0).then_some(at.calls),
@@ -359,7 +391,7 @@ fn interp_slow(
         .map(|s| dragoon_interp::Quick {
             user: options.user as usize,
             store: s.fast_store,
-            pipe: s.pipe.map(|p| dragoon_interp::Pipe { mask: p.mask, value: p.value, cur: p.cur, end: p.end }),
+            pipe: s.pipe,
             fast_window,
             low: s.low,
             leave_on_fault: s.leave_on_fault,

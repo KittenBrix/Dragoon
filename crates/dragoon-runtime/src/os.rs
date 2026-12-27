@@ -43,6 +43,11 @@ impl Reserved {
         Self::reserve(0, size).unwrap_or_else(|| panic!("no address space: {}", std::io::Error::last_os_error()))
     }
 
+    /// The same. None if there is not as much address space: [`std::io::Error::last_os_error`] says more.
+    pub fn try_new(size: usize) -> Option<Self> {
+        Self::reserve(0, size)
+    }
+
     /// The same at this address, a multiple of 64 KiB. None if something is there.
     pub fn at(address: usize, size: usize) -> Option<Self> {
         Self::reserve(address, size)

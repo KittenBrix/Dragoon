@@ -1,12 +1,11 @@
 use crate::{
     CapiPipe, Compute, FastStore, InterpOptions, Marks, Options, SlowHandlers, SlowLoad, SlowStore, interp_slow,
-    x64_slow,
 };
 use dragoon_engine::{Context, Decoder, Engine};
+use dragoon_interp::Pipe;
 use dragoon_ir::guest::{Base, ByteMap, Reg, Space, Storage};
 use dragoon_ir::{Around, Function, Guest, Shape, Type};
 use dragoon_ppc::{Liveness, Offsets};
-use dragoon_x64::Pipe;
 
 /// 32-bit PowerPC code with paired singles, for the engine.
 struct Decode {
@@ -181,8 +180,17 @@ pub unsafe extern "C" fn dragoon_ppc_memory_new(
     memory: *const PpcMemory,
 ) -> *mut Engine {
     let (options, r, estimates, mem) = unsafe { (&*options, &*registers, &*estimates, memory.as_ref()) };
-    let (decode, slow) = ppc_setup(options, r, mem, true);
-    x64_slow(Box::new(decode), options, 0, estimates.to_vec(), slow)
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (decode, slow) = ppc_setup(options, r, mem, true);
+        crate::x64_slow(Box::new(decode), options, 0, estimates.to_vec(), slow)
+    }
+    // There is no JIT for this processor.
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (options, r, estimates, mem);
+        std::ptr::null_mut()
+    }
 }
 
 /// An interpreted engine for PowerPC code (threaded C bytecode in non-executable data memory).
@@ -244,9 +252,13 @@ pub unsafe extern "C" fn dragoon_ppc_interp_memory_new_ex(
         })
         .unwrap_or_default();
     let (decode, slow) = ppc_setup(options, r, mem, false);
+    let code = unsafe { interp.as_ref() }
+        .filter(|ex| ex.link_count != 0)
+        .map_or((0, 1 << 30), |ex| (ex.link_start.into(), ex.link_count));
+    assert!(code.0 % 4 == 0 && code.0 + u64::from(code.1) * 4 <= 1 << 32, "no such code");
     // Pin PowerPC r1 (stack pointer) in host CPU register `pin0`; r3 stays directly shadowed in `vregs`
     // to avoid `MovP1ToV` spill traffic on general ALU/load/branch instructions.
-    interp_slow(Box::new(decode), options, 0, estimates.to_vec(), slow, [Some(Reg(1)), None], fast_window, chains)
+    interp_slow(Box::new(decode), options, code, estimates.to_vec(), slow, [Some(Reg(1)), None], fast_window, chains)
 }
 
 /// A field of the condition register as four bits.

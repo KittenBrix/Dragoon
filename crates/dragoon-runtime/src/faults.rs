@@ -58,6 +58,12 @@ pub fn catch() {
     ONCE.call_once(|| assert!(!unsafe { AddVectoredExceptionHandler(1, Some(handle)) }.is_null()));
 }
 
+/// Nothing catches faults here, so there is no guarded memory.
+#[cfg(not(all(any(windows, target_os = "linux"), target_arch = "x86_64")))]
+pub fn catch() {
+    unimplemented!("guarded memory needs x86-64 Linux or Windows");
+}
+
 /// Handles faults in compiled code from now on, on all threads. Leaves all other faults to whoever handled them before.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn catch() {
