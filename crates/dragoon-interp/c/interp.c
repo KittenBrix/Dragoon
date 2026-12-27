@@ -2032,6 +2032,286 @@ static DRAGOON_INTERP_CC DRAGOON_INTERP_COLD uint64_t cold_link_miss(DRAGOON_INT
     return di_cold_exit(state, cyc, vregs, acc_i, acc_f, pin0, pin1, cold);
 }
 
+static DRAGOON_INTERP_CC DRAGOON_INTERP_COLD uint64_t cold_return_direct_tbl_miss(DRAGOON_INTERP_PARAMS) {
+    const DragoonInterpFrame *f = di_frame(vregs);
+    const DragoonInterpSetup *setup = f->setup;
+    if (DRAGOON_INTERP_UNLIKELY(__atomic_load_n(state + setup->off_stop, __ATOMIC_RELAXED) != 0)) {
+        DRAGOON_INTERP_MUSTTAIL return cold_link_miss(DRAGOON_INTERP_ARGS(pc, insn));
+    }
+    uint64_t d = vregs[di_a(insn)] - f->link_start;
+    uint64_t meta = f->link_meta;
+    uint32_t s = (uint32_t)(meta & 0xffu);
+    uint32_t count = (uint32_t)(meta >> 32);
+    uint64_t idx = (d >> s) | (d << ((-s) & 63u));
+    if (DRAGOON_INTERP_LIKELY(idx < count)) {
+        uintptr_t code = (uintptr_t)__atomic_load_n(f->link_tbl + idx, __ATOMIC_ACQUIRE);
+        if (DRAGOON_INTERP_LIKELY(code != 0)) {
+            DRAGOON_INTERP_DISPATCH((const uint64_t *)code);
+        }
+    }
+    DRAGOON_INTERP_MUSTTAIL return cold_link_miss(DRAGOON_INTERP_ARGS(pc, insn));
+}
+
+#define DI_RAS_PUSH(f_ptr, back_pc_val, ret_slot_ptr)                                                                  \
+    do {                                                                                                               \
+        uint32_t _top = (f_ptr)->ras_top;                                                                              \
+        DragoonRasEntry *_e = &(f_ptr)->ras[_top];                                                                     \
+        _e->pc = (back_pc_val);                                                                                        \
+        _e->ret_slot = (ret_slot_ptr);                                                                                 \
+        (f_ptr)->ras_top = (uint8_t)((_top + 1u) & (DRAGOON_INTERP_RAS_SIZE - 1u));                                    \
+        uint32_t _len = (f_ptr)->ras_len;                                                                              \
+        (f_ptr)->ras_len = (uint8_t)(_len + (_len < DRAGOON_INTERP_RAS_SIZE));                                         \
+    } while (0)
+
+#define DEF_LINK_DIRECT_LIMIT(name, sync_stmt)                                                                         \
+    DI_HANDLER(name) {                                                                                                 \
+        sync_stmt;                                                                                                     \
+        const DragoonInterpSetup *setup = di_frame(vregs)->setup;                                                      \
+        if (DRAGOON_INTERP_UNLIKELY(__atomic_load_n(state + setup->off_stop, __ATOMIC_RELAXED) != 0)) {                \
+            DRAGOON_INTERP_DISPATCH(pc + 1);                                                                           \
+        }                                                                                                              \
+        const uint64_t *target = (const uint64_t *)(uintptr_t)__atomic_load_n(pc, __ATOMIC_ACQUIRE);                   \
+        DRAGOON_INTERP_DISPATCH(target);                                                                               \
+    }
+
+DEF_LINK_DIRECT_LIMIT(mov_p0_link_direct_limit, pin0 = vregs[di_b(insn)])
+DEF_LINK_DIRECT_LIMIT(mov_v_to_v_link_direct_limit, vregs[di_a(insn)] = vregs[di_b(insn)])
+DEF_LINK_DIRECT_LIMIT(const32_to_v_link_direct_limit, vregs[di_a(insn)] = (uint64_t)di_uimm32(insn))
+
+#define DEF_LINK_CALL_DIRECT_LIMIT(name, sync_stmt)                                                                    \
+    DI_HANDLER(name) {                                                                                                 \
+        sync_stmt;                                                                                                     \
+        DragoonInterpFrame *f = di_frame(vregs);                                                                       \
+        if (DRAGOON_INTERP_UNLIKELY(__atomic_load_n(state + f->setup->off_stop, __ATOMIC_RELAXED) != 0)) {             \
+            DRAGOON_INTERP_DISPATCH(pc + 3);                                                                           \
+        }                                                                                                              \
+        DI_RAS_PUSH(f, pc[1], pc + 2);                                                                                 \
+        const uint64_t *target = (const uint64_t *)(uintptr_t)__atomic_load_n(pc, __ATOMIC_ACQUIRE);                   \
+        DRAGOON_INTERP_DISPATCH(target);                                                                               \
+    }
+
+DEF_LINK_CALL_DIRECT_LIMIT(link_call_direct_limit, (void)0)
+DEF_LINK_CALL_DIRECT_LIMIT(mov_p0_link_call_direct_limit, pin0 = vregs[di_b(insn)])
+DEF_LINK_CALL_DIRECT_LIMIT(mov_v_to_v_link_call_direct_limit, vregs[di_a(insn)] = vregs[di_b(insn)])
+DEF_LINK_CALL_DIRECT_LIMIT(const32_to_v_link_call_direct_limit, vregs[di_a(insn)] = (uint64_t)di_uimm32(insn))
+
+#define DEF_LINK_DIRECT_TBL_LIMIT(name, sync_stmt)                                                                     \
+    DI_HANDLER(name) {                                                                                                 \
+        sync_stmt;                                                                                                     \
+        const DragoonInterpFrame *f = di_frame(vregs);                                                                 \
+        pc += 1;                                                                                                       \
+        if (DRAGOON_INTERP_UNLIKELY(__atomic_load_n(state + f->setup->off_stop, __ATOMIC_RELAXED) != 0)) {             \
+            DRAGOON_INTERP_MUSTTAIL return cold_link_miss(DRAGOON_INTERP_ARGS(pc, insn));                              \
+        }                                                                                                              \
+        uint64_t d = vregs[di_a(insn)] - f->link_start;                                                                \
+        uint64_t meta = f->link_meta;                                                                                  \
+        uint32_t s = (uint32_t)(meta & 0xffu);                                                                         \
+        uint32_t count = (uint32_t)(meta >> 32);                                                                       \
+        uint64_t idx = (d >> s) | (d << ((-s) & 63u));                                                                 \
+        if (DRAGOON_INTERP_LIKELY(idx < count)) {                                                                      \
+            uintptr_t code = (uintptr_t)__atomic_load_n(f->link_tbl + idx, __ATOMIC_ACQUIRE);                          \
+            if (DRAGOON_INTERP_LIKELY(code != 0)) {                                                                    \
+                DRAGOON_INTERP_DISPATCH((const uint64_t *)code);                                                       \
+            }                                                                                                          \
+        }                                                                                                              \
+        DRAGOON_INTERP_MUSTTAIL return cold_link_miss(DRAGOON_INTERP_ARGS(pc, insn));                                  \
+    }
+
+DEF_LINK_DIRECT_TBL_LIMIT(link_direct_tbl_limit, (void)0)
+DEF_LINK_DIRECT_TBL_LIMIT(mov_p0_link_direct_tbl_limit, pin0 = vregs[di_b(insn)])
+DEF_LINK_DIRECT_TBL_LIMIT(mov_v_to_v_link_direct_tbl_limit, vregs[di_b(insn)] = vregs[di_c(insn)])
+DEF_LINK_DIRECT_TBL_LIMIT(const32_to_v_link_direct_tbl_limit, vregs[di_b(insn)] = (uint64_t)di_uimm32(insn))
+
+DI_HANDLER(link_call_direct_tbl_limit) {
+    DragoonInterpFrame *f = di_frame(vregs);
+    pc += 1; /* pc[-1]=ColdExit*, pc[0]=back_pc, pc+1=ret_slot */
+    if (DRAGOON_INTERP_UNLIKELY(__atomic_load_n(state + f->setup->off_stop, __ATOMIC_RELAXED) != 0)) {
+        DRAGOON_INTERP_MUSTTAIL return cold_link_miss(DRAGOON_INTERP_ARGS(pc, insn));
+    }
+    DI_RAS_PUSH(f, pc[0], pc + 1);
+    uint64_t d = vregs[di_a(insn)] - f->link_start;
+    uint64_t meta = f->link_meta;
+    uint32_t s = (uint32_t)(meta & 0xffu);
+    uint32_t count = (uint32_t)(meta >> 32);
+    uint64_t idx = (d >> s) | (d << ((-s) & 63u));
+    if (DRAGOON_INTERP_LIKELY(idx < count)) {
+        uintptr_t code = (uintptr_t)__atomic_load_n(f->link_tbl + idx, __ATOMIC_ACQUIRE);
+        if (DRAGOON_INTERP_LIKELY(code != 0)) {
+            DRAGOON_INTERP_DISPATCH((const uint64_t *)code);
+        }
+    }
+    DRAGOON_INTERP_MUSTTAIL return cold_link_miss(DRAGOON_INTERP_ARGS(pc, insn));
+}
+
+#define DEF_LINK_RETURN_DIRECT_TBL_LIMIT(name, sync_stmt)                                                              \
+    DI_HANDLER(name) {                                                                                                 \
+        sync_stmt;                                                                                                     \
+        DragoonInterpFrame *f = di_frame(vregs);                                                                       \
+        uint64_t target_pc = vregs[di_a(insn)];                                                                        \
+        pc += 1;                                                                                                       \
+        uint32_t len = f->ras_len;                                                                                     \
+        if (DRAGOON_INTERP_LIKELY(len != 0)) {                                                                         \
+            uint32_t top = (f->ras_top - 1u) & (DRAGOON_INTERP_RAS_SIZE - 1u);                                         \
+            const DragoonRasEntry *e = &f->ras[top];                                                                   \
+            if (DRAGOON_INTERP_LIKELY(e->pc == target_pc)) {                                                           \
+                f->ras_top = (uint8_t)top;                                                                             \
+                f->ras_len = (uint8_t)(len - 1u);                                                                      \
+                uintptr_t code = (uintptr_t)__atomic_load_n(e->ret_slot, __ATOMIC_ACQUIRE);                            \
+                if (DRAGOON_INTERP_LIKELY(code != 0)) {                                                                \
+                    DRAGOON_INTERP_DISPATCH((const uint64_t *)code);                                                   \
+                }                                                                                                      \
+                DRAGOON_INTERP_MUSTTAIL return cold_link_miss(DRAGOON_INTERP_ARGS(pc, insn));                          \
+            }                                                                                                          \
+        }                                                                                                              \
+        DRAGOON_INTERP_MUSTTAIL return cold_return_direct_tbl_miss(DRAGOON_INTERP_ARGS(pc, insn));                     \
+    }
+
+DEF_LINK_RETURN_DIRECT_TBL_LIMIT(link_return_direct_tbl_limit, (void)0)
+DEF_LINK_RETURN_DIRECT_TBL_LIMIT(mov_p0_link_return_direct_tbl_limit, pin0 = vregs[di_b(insn)])
+DEF_LINK_RETURN_DIRECT_TBL_LIMIT(mov_v_to_v_link_return_direct_tbl_limit, vregs[di_b(insn)] = vregs[di_c(insn)])
+DEF_LINK_RETURN_DIRECT_TBL_LIMIT(const32_to_v_link_return_direct_tbl_limit, vregs[di_b(insn)] = (uint64_t)di_uimm32(insn))
+
+/* Compact scalar run sync for inline hooks: avoids memcpy@plt, vzeroupper, and YMM spills. */
+static inline void di_hook_store_runs(
+    const DragoonShadowRun *runs, uint32_t n, uint8_t *state, const uint64_t *vregs) {
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t *dst = state + runs[i].state_off;
+        const uint64_t *src = vregs + runs[i].vreg_start;
+        uint32_t cnt = runs[i].count;
+        uint8_t ty = runs[i].ty;
+        if (DRAGOON_INTERP_LIKELY(ty == 1)) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+            for (uint32_t j = 0; j < cnt; j++) {
+                di_wr32(dst + (size_t)j * 4u, (uint32_t)src[j]);
+            }
+        } else if (ty == 2) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+            for (uint32_t j = 0; j < cnt; j++) {
+                di_wr64(dst + (size_t)j * 8u, src[j]);
+            }
+        } else {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+            for (uint32_t j = 0; j < cnt; j++) {
+                dst[j] = (uint8_t)(src[j] & 1u);
+            }
+        }
+    }
+}
+
+static inline void di_hook_load_runs(
+    const DragoonShadowRun *runs, uint32_t n, const uint8_t *state, uint64_t *vregs) {
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *src = state + runs[i].state_off;
+        uint64_t *dst = vregs + runs[i].vreg_start;
+        uint32_t cnt = runs[i].count;
+        uint8_t ty = runs[i].ty;
+        if (DRAGOON_INTERP_LIKELY(ty == 1)) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+            for (uint32_t j = 0; j < cnt; j++) {
+                dst[j] = (uint64_t)di_rd32(src + (size_t)j * 4u);
+            }
+        } else if (ty == 2) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+            for (uint32_t j = 0; j < cnt; j++) {
+                dst[j] = di_rd64(src + (size_t)j * 8u);
+            }
+        } else {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+            for (uint32_t j = 0; j < cnt; j++) {
+                dst[j] = (uint64_t)(src[j] & 1u);
+            }
+        }
+    }
+}
+
+DI_HANDLER(hook_call_return_limit) {
+    DragoonInterpFrame *f = di_frame(vregs);
+    const DragoonInterpSetup *setup = f->setup;
+    const DragoonHookCall *h = (const DragoonHookCall *)(uintptr_t)pc[0];
+    if (h->store_run_count != 0) {
+        di_hook_store_runs(h->store_runs, h->store_run_count, state, vregs);
+    }
+    if (h->flush_pin0) {
+        if (setup->pin_kind[0] == 1) di_wr32(state + setup->pin_off[0], (uint32_t)pin0);
+        else if (setup->pin_kind[0] == 2) di_wr64(state + setup->pin_off[0], pin0);
+    }
+    if (h->flush_pin1) {
+        if (setup->pin_kind[1] == 1) di_wr32(state + setup->pin_off[1], (uint32_t)pin1);
+        else if (setup->pin_kind[1] == 2) di_wr64(state + setup->pin_off[1], pin1);
+    }
+    di_wr64(state + setup->off_pc, h->pc);
+    di_wr64(state + setup->off_next, UINT64_MAX);
+
+    uint64_t to = h->fn(h->user, state, h->pc);
+
+    if (h->load_run_count != 0) {
+        di_hook_load_runs(h->load_runs, h->load_run_count, state, vregs);
+    }
+    if (h->reload_pin0) {
+        if (setup->pin_kind[0] == 1) pin0 = (uint64_t)di_rd32(state + setup->pin_off[0]);
+        else if (setup->pin_kind[0] == 2) pin0 = di_rd64(state + setup->pin_off[0]);
+    }
+    if (h->reload_pin1) {
+        if (setup->pin_kind[1] == 1) pin1 = (uint64_t)di_rd32(state + setup->pin_off[1]);
+        else if (setup->pin_kind[1] == 2) pin1 = di_rd64(state + setup->pin_off[1]);
+    }
+
+    if (DRAGOON_INTERP_UNLIKELY(to == UINT64_MAX)) {
+        if (DRAGOON_INTERP_UNLIKELY(__atomic_load_n(state + setup->off_stop, __ATOMIC_RELAXED) != 0)) {
+            return di_hook_cold_exit(setup, state, vregs, pin0, pin1, 0, 0, h->orig_exit);
+        }
+        uintptr_t orig = (uintptr_t)__atomic_load_n(pc + 1, __ATOMIC_ACQUIRE);
+        if (DRAGOON_INTERP_LIKELY(orig != 0)) {
+            DRAGOON_INTERP_DISPATCH((const uint64_t *)orig);
+        }
+        return di_hook_cold_exit(setup, state, vregs, pin0, pin1, 0, 0, h->orig_exit);
+    }
+
+    if (DRAGOON_INTERP_UNLIKELY(__atomic_load_n(state + setup->off_stop, __ATOMIC_RELAXED) != 0)) {
+        return di_hook_cold_exit(setup, state, vregs, pin0, pin1, to, 1, h->poll_exit);
+    }
+
+    uint32_t len = f->ras_len;
+    if (DRAGOON_INTERP_LIKELY(len != 0)) {
+        uint32_t top = (f->ras_top - 1u) & (DRAGOON_INTERP_RAS_SIZE - 1u);
+        const DragoonRasEntry *e = &f->ras[top];
+        if (DRAGOON_INTERP_LIKELY(e->pc == to)) {
+            f->ras_top = (uint8_t)top;
+            f->ras_len = (uint8_t)(len - 1u);
+            uintptr_t code = (uintptr_t)__atomic_load_n(e->ret_slot, __ATOMIC_ACQUIRE);
+            if (DRAGOON_INTERP_LIKELY(code != 0)) {
+                DRAGOON_INTERP_DISPATCH((const uint64_t *)code);
+            }
+            return di_hook_cold_exit(setup, state, vregs, pin0, pin1, to, 1, h->ret_exit);
+        }
+    }
+
+    uint64_t d = to - f->link_start;
+    uint64_t meta = f->link_meta;
+    uint32_t s = (uint32_t)(meta & 0xffu);
+    uint32_t count = (uint32_t)(meta >> 32);
+    uint64_t idx = (d >> s) | (d << ((-s) & 63u));
+    if (DRAGOON_INTERP_LIKELY(idx < count)) {
+        uintptr_t code = (uintptr_t)__atomic_load_n(f->link_tbl + idx, __ATOMIC_ACQUIRE);
+        if (DRAGOON_INTERP_LIKELY(code != 0)) {
+            DRAGOON_INTERP_DISPATCH((const uint64_t *)code);
+        }
+    }
+    return di_hook_cold_exit(setup, state, vregs, pin0, pin1, to, 1, h->ret_exit);
+}
+
 /* Fast Links::Direct (!twice, !limit): leaf preserve_none handler with cached link_meta in frame! */
 DI_HANDLER(link_direct_tbl) {
     const DragoonInterpFrame *f = di_frame(vregs);
@@ -2835,6 +3115,26 @@ static const dragoon_interp_handler_t BASE_TABLE[DI_OP_BASE_COUNT] = {
     [DI_OP_ST16BE_CHK_CLEAN] = di_h_st16be_chk_clean,
     [DI_OP_ST32BE_CHK_CLEAN] = di_h_st32be_chk_clean,
     [DI_OP_ST64BE_CHK_CLEAN] = di_h_st64be_chk_clean,
+    [DI_OP_MOV_P0_LINK_DIRECT_LIMIT] = di_h_mov_p0_link_direct_limit,
+    [DI_OP_MOV_V_TO_V_LINK_DIRECT_LIMIT] = di_h_mov_v_to_v_link_direct_limit,
+    [DI_OP_CONST32_TO_V_LINK_DIRECT_LIMIT] = di_h_const32_to_v_link_direct_limit,
+    [DI_OP_LINK_CALL_DIRECT_LIMIT] = di_h_link_call_direct_limit,
+    [DI_OP_MOV_P0_LINK_CALL_DIRECT_LIMIT] = di_h_mov_p0_link_call_direct_limit,
+    [DI_OP_MOV_V_TO_V_LINK_CALL_DIRECT_LIMIT] = di_h_mov_v_to_v_link_call_direct_limit,
+    [DI_OP_CONST32_TO_V_LINK_CALL_DIRECT_LIMIT] = di_h_const32_to_v_link_call_direct_limit,
+    [DI_OP_LINK_DIRECT_TBL_LIMIT] = di_h_link_direct_tbl_limit,
+    [DI_OP_MOV_P0_LINK_DIRECT_TBL_LIMIT] = di_h_mov_p0_link_direct_tbl_limit,
+    [DI_OP_MOV_V_TO_V_LINK_DIRECT_TBL_LIMIT] = di_h_mov_v_to_v_link_direct_tbl_limit,
+    [DI_OP_CONST32_TO_V_LINK_DIRECT_TBL_LIMIT] = di_h_const32_to_v_link_direct_tbl_limit,
+    [DI_OP_LINK_CALL_DIRECT_TBL_LIMIT] = di_h_link_call_direct_tbl_limit,
+    [DI_OP_LINK_RETURN_DIRECT_TBL_LIMIT] = di_h_link_return_direct_tbl_limit,
+    [DI_OP_MOV_P0_LINK_RETURN_DIRECT_TBL_LIMIT] = di_h_mov_p0_link_return_direct_tbl_limit,
+    [DI_OP_MOV_V_TO_V_LINK_RETURN_DIRECT_TBL_LIMIT] = di_h_mov_v_to_v_link_return_direct_tbl_limit,
+    [DI_OP_CONST32_TO_V_LINK_RETURN_DIRECT_TBL_LIMIT] = di_h_const32_to_v_link_return_direct_tbl_limit,
+    [DI_OP_HOOK_CALL_RETURN_LIMIT] = di_h_hook_call_return_limit,
+    [DI_OP_FUSED_CHECK_ADDR32_TABLES2_V_OFF] = di_h_fused_check_addr32_tables2_v_off,
+    [DI_OP_CHECK_TABLES2_V] = di_h_check_tables2_v,
+    [DI_OP_CHECK_TABLES2_P0] = di_h_check_tables2_p0,
 };
 
 const dragoon_interp_handler_t *dragoon_interp_base_table(void) { return BASE_TABLE; }
@@ -2890,6 +3190,8 @@ size_t dragoon_interp_enter(uint8_t *state, size_t code, void *out_exit) {
             ? s0_tbl_ptr(setup->space0_dirty_base, setup->space0_dirty_off, state, ram, setup->space0_ram_bias)
             : NULL;
     frame.s0_dirty_shift = setup->space0_dirty_shift;
+    frame.ras_top = 0;
+    frame.ras_len = 0;
     frame.s0_dirty_biased = setup->space0_has_dirty
                                 ? ((uintptr_t)frame.s0_dirty_ptr -
                                    (uintptr_t)(setup->space0_check_value >> setup->space0_dirty_shift))

@@ -656,6 +656,27 @@ pub enum Op {
     St32beChkClean,
     St64beChkClean,
 
+    MovP0LinkDirectLimit,
+    MovVToVLinkDirectLimit,
+    Const32ToVLinkDirectLimit,
+    LinkCallDirectLimit,
+    MovP0LinkCallDirectLimit,
+    MovVToVLinkCallDirectLimit,
+    Const32ToVLinkCallDirectLimit,
+    LinkDirectTblLimit,
+    MovP0LinkDirectTblLimit,
+    MovVToVLinkDirectTblLimit,
+    Const32ToVLinkDirectTblLimit,
+    LinkCallDirectTblLimit,
+    LinkReturnDirectTblLimit,
+    MovP0LinkReturnDirectTblLimit,
+    MovVToVLinkReturnDirectTblLimit,
+    Const32ToVLinkReturnDirectTblLimit,
+    HookCallReturnLimit,
+    FusedCheckAddr32Tables2VOff,
+    CheckTables2V,
+    CheckTables2P0,
+
     BaseCount,
 }
 

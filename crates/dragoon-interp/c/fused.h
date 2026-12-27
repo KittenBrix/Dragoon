@@ -1223,9 +1223,26 @@ DI_HANDLER(fused_check_addr32_tables2_v) {
     }
     const DragoonInterpFrame *f = di_frame(vregs);
     uint8_t *dirty = f->s0_dirty_ptr;
-    uint32_t shift = (uint32_t)((f->s0_tbl_info >> 8) & 0xffu);
+    uint32_t shift = f->s0_dirty_shift;
     dirty[rel >> shift] = 1;
     dirty[(rel + (uint32_t)di_b(insn)) >> shift] = 1;
+    DRAGOON_INTERP_NEXT();
+}
+
+/* Same for arbitrary u8 d0 = lo1 - lo0 and u16 d1 = end - lo0 (i16 cold_delta in w[63:48]).
+ * Word 1: enc(op, base_slot, d0_u8, lo0 - check_value);
+ * Word 2: limit32 | ((uint64_t)d1_u16 << 32) | ((uint64_t)(uint16_t)(int16_t)cold_delta << 48) */
+DI_HANDLER(fused_check_addr32_tables2_v_off) {
+    uint64_t w = *pc++;
+    uint32_t rel = (uint32_t)vregs[di_a(insn)] + di_uimm32(insn);
+    if (DRAGOON_INTERP_UNLIKELY(rel > (uint32_t)w)) {
+        DRAGOON_INTERP_DISPATCH(pc + (int16_t)(w >> 48));
+    }
+    const DragoonInterpFrame *f = di_frame(vregs);
+    uint8_t *dirty = f->s0_dirty_ptr;
+    uint32_t shift = f->s0_dirty_shift;
+    dirty[(rel + (uint32_t)di_b(insn)) >> shift] = 1;
+    dirty[(rel + (uint32_t)(uint16_t)(w >> 32)) >> shift] = 1;
     DRAGOON_INTERP_NEXT();
 }
 
@@ -1239,8 +1256,32 @@ DI_HANDLER(fused_check_addr32_tables2_p0) {
     }
     const DragoonInterpFrame *f = di_frame(vregs);
     uint8_t *dirty = f->s0_dirty_ptr;
-    uint32_t shift = (uint32_t)((f->s0_tbl_info >> 8) & 0xffu);
+    uint32_t shift = f->s0_dirty_shift;
     dirty[(rel + (uint32_t)di_a(insn)) >> shift] = 1;
     dirty[(rel + (uint32_t)di_b(insn)) >> shift] = 1;
+    DRAGOON_INTERP_NEXT();
+}
+
+/* Standalone 2-mark dirty check (no protect table, non-guarded 32-bit Space 0, span <= 1 << shift).
+ * Word 1: enc(op, base_slot, span_u8, lo32) */
+DI_HANDLER(check_tables2_v) {
+    const DragoonInterpFrame *f = di_frame(vregs);
+    uint32_t addr = (uint32_t)vregs[di_a(insn)] + di_uimm32(insn);
+    uint32_t mask = (uint32_t)f->s0_offset_mask;
+    uint32_t shift = f->s0_dirty_shift;
+    uint8_t *dirty = f->s0_dirty_ptr;
+    dirty[(addr & mask) >> shift] = 1;
+    dirty[((addr + (uint32_t)di_b(insn)) & mask) >> shift] = 1;
+    DRAGOON_INTERP_NEXT();
+}
+
+DI_HANDLER(check_tables2_p0) {
+    const DragoonInterpFrame *f = di_frame(vregs);
+    uint32_t addr = (uint32_t)pin0 + di_uimm32(insn);
+    uint32_t mask = (uint32_t)f->s0_offset_mask;
+    uint32_t shift = f->s0_dirty_shift;
+    uint8_t *dirty = f->s0_dirty_ptr;
+    dirty[(addr & mask) >> shift] = 1;
+    dirty[((addr + (uint32_t)di_b(insn)) & mask) >> shift] = 1;
     DRAGOON_INTERP_NEXT();
 }

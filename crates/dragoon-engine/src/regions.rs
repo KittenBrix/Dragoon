@@ -197,13 +197,23 @@ impl Shared {
 
 /// Tells `perf` which guest code a region is, if the environment variable `DRAGOON_PERF` is set. If it names a directory
 /// that has a file `<pc>.ir`, the IR of the region for that pc is written there, and its machine code to `<pc>.bin`.
-fn name(region: &Region, f: &Function, guest: &Guest) {
+fn perf_map() -> Option<&'static (PathBuf, Mutex<File>)> {
     static TO: LazyLock<Option<(PathBuf, Mutex<File>)>> = LazyLock::new(|| {
         let to = PathBuf::from(std::env::var_os("DRAGOON_PERF")?);
         let map = File::create(format!("/tmp/perf-{}.map", std::process::id())).ok()?;
         Some((to, Mutex::new(map)))
     });
-    let Some((to, map)) = &*TO else { return };
+    TO.as_ref()
+}
+
+fn name_hook(region: &Region, pc: u64) {
+    let Some((_, map)) = perf_map() else { return };
+    let (at, bytes) = (region.address, region.cost.bytes);
+    _ = writeln!(map.lock().unwrap(), "{at:x} {bytes:x} guest_{pc:08x}");
+}
+
+fn name(region: &Region, f: &Function, guest: &Guest) {
+    let Some((to, map)) = perf_map() else { return };
     let (at, bytes) = (region.address, region.cost.bytes);
     // Nothing depends on this, so it may fail.
     _ = writeln!(map.lock().unwrap(), "{at:x} {bytes:x} guest_{:08x}", f.entry);
@@ -280,12 +290,43 @@ impl Inner {
     ) -> Option<Vec<(u64, Kind)>> {
         let start = Instant::now();
         let mut compiler = self.compiler();
-        let (mut function, source, context, called, version) = {
+        let mut fast_hook: Option<(Region, u64)> = None;
+        let built = {
             let alone = self.alone.read().unwrap();
-            let hook = alone.hooks.get(&pc).filter(|_| kind != Kind::Original);
-            if let Some(&hook) = hook {
-                let (function, called) = self.hooked(pc, hook);
-                (function, Source::default(), None, called, alone.version)
+            let hook = alone.hooks.get(&pc).filter(|_| kind != Kind::Original).cloned();
+            if let Some(hook) = hook {
+                let try_fast = if self.seen.get().is_none() {
+                    match &hook {
+                        Hook::Call(function, user) => compiler.backend.compile_hook(
+                            pc,
+                            pc + OWN,
+                            *function,
+                            *user,
+                            None,
+                            None,
+                            &mut compiler.memory,
+                        ),
+                        Hook::CallRanges { function, user, reads, writes } => compiler.backend.compile_hook(
+                            pc,
+                            pc + OWN,
+                            *function,
+                            *user,
+                            reads.as_deref(),
+                            writes.as_deref(),
+                            &mut compiler.memory,
+                        ),
+                        Hook::Stop(_) => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(region) = try_fast {
+                    fast_hook = Some((region, alone.version));
+                    None
+                } else {
+                    let (function, called) = self.hooked(pc, hook);
+                    Some((function, Source::default(), None, called, alone.version))
+                }
             } else {
                 let context = context.filter(|_| !alone.restless.contains(&pc));
                 let words = RefCell::new(vec![]);
@@ -337,9 +378,41 @@ impl Inner {
                     }
                     self.check(&f);
                 }
-                (f, Source::new(words.into_inner()), context, None, alone.version)
+                Some((f, Source::new(words.into_inner()), context, None, alone.version))
             }
         };
+        if let Some((region, version)) = fast_hook {
+            assert!(region.cost.bytes < ROOM, "a region with {} bytes of code", region.cost.bytes);
+            let took = start.elapsed();
+            let (code, tables) = (region.cost.bytes, region.cost.tables);
+            let new = Compiled {
+                region,
+                source: Source::default(),
+                context: None,
+                asked: whom != For::Region,
+                _called: None,
+            };
+            name_hook(&new.region, pc);
+            let good = self.install(pc, kind, new, compiler.age, version);
+            self.compilers.lock().unwrap().push(compiler);
+
+            let mut stats = self.stats.lock().unwrap();
+            stats.regions += 1;
+            stats.code += code as u64;
+            stats.tables += tables as u64;
+            stats.wasted += u64::from(!good);
+            stats.time += took;
+            stats.longest = stats.longest.max(took);
+            drop(stats);
+
+            let mut onward = if self.setup.layout.patch { vec![(pc, Kind::Original)] } else { vec![] };
+            onward.retain(|&(pc, kind)| self.lacks(pc, kind));
+            if !good || onward.is_empty() || !self.spare(&self.shared.lock().unwrap()) {
+                onward.clear();
+            }
+            return Some(onward);
+        }
+        let (mut function, source, context, called, version) = built.expect("built");
         if let Some(seen) = self.seen.get() {
             function.note(|spot| seen.missing(spot));
         }
@@ -404,7 +477,7 @@ impl Inner {
                 b.leave(Leave::Stop(reason));
                 return (b.finish(), None);
             }
-            Hook::Call(function, user) => (function, user),
+            Hook::Call(function, user) | Hook::CallRanges { function, user, .. } => (function, user),
         };
         let called = Box::new(Called { function, user, layout: self.setup.layout.clone() });
         let at = b.iconst(Type::I64, &raw const *called as u64);

@@ -394,8 +394,9 @@ the guest in step:
 clears it and goes on. When that happens depends on timing, so it must not change what the guest sees.
 
 **Without counting:** if the emulator has no use for the cycles, `polls::uncount` takes every `tick` and all pending cycles
-out. Polls stay, and only ask whether another thread wants the guest to stop. One right before a region's end goes as well
-if the backend asks there anyway.
+out. Polls stay only to ask whether another thread wants the guest to stop. If the backend asks there anyway when leaving
+a region, polls before a region's end and polls that are not needed to break a loop go as well, while every loop still
+keeps a poll.
 
 Every loop must contain a poll. The verifier rejects a region without one. Loops through several regions are up to the
 decoder: every guest loop must poll.

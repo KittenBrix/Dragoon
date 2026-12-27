@@ -9,11 +9,13 @@ bytecode into read-write data memory (`Backend::executable() == false`).
 
 ## Architecture
 
-1. **Optimize first, then interpret.** `dragoon_interp::Compiler` runs after all IR passes (`Shape::BEST`, forwarding,
-   liveness). Linear-time intra-block adjacency scheduling sinks single-use pure SSA ops immediately before their
-   consumer without ever moving guest memory accesses or barriers. Exact CFG block-level liveness, lifetime-hole phi
-   coalescing, `ZExt` / safe `Trunc(I64 -> I32)` alias elision, and single-predecessor `Tick` hoisting minimize bytecode
-   and slot traffic.
+1. **Optimize first, then interpret.** `dragoon_interp::Compiler` runs after all IR passes (`Live::Nowhere` in the C
+   API so loop values stay directly in shadowed guest registers without loop-entry/exit copies, forwarding, liveness,
+   and `polls::uncount(f, true)` pruning non-loop polls when `Layout::limit()` is active). Linear-time intra-block
+   adjacency scheduling sinks single-use pure SSA ops immediately before their consumer without ever moving guest memory
+   accesses or barriers. Exact CFG block-level liveness, lifetime-hole phi coalescing, cross-block write-back coalescing
+   (bounded 24-block forward walk), `ZExt` / safe `Trunc(I64 -> I32)` alias elision, and single-predecessor `Tick`
+   hoisting minimize bytecode and slot traffic.
 2. **No central loop.** Bytecode handlers live in C (`crates/dragoon-interp/c/interp.c`, `fused.h`, `cold.c`), compiled
    with Clang using `__attribute__((preserve_none))` and `__attribute__((musttail))`. Every instruction ends with a
    direct tail-call jump to the next handler with zero stack frame. Every conditional guest branch has separate taken
@@ -31,12 +33,18 @@ bytecode into read-write data memory (`Backend::executable() == false`).
      `r3` avoids pin-to-vreg spill traffic on general ALU/load/branch ops)
    - **Direct guest-register shadowing:** scalar guest registers are shadowed directly in `frame.vregs[0..shadow_count]`
      across region execution, synced in contiguous runs via `di_shadow_load`/`di_shadow_store` (AVX2-vectorized on
-     x86-64, 4-wide auto-vectorized elsewhere) only at entry, exit, and helper calls. Write-back coalescing writes
-     single-block results directly into a register's shadow slot when safe across intervening exits.
+     x86-64, 4-wide auto-vectorized elsewhere) only at entry, exit, and helper calls. Both intra-block and bounded
+     cross-block write-back coalescing write results directly into a register's shadow slot whenever every forward path
+     agrees.
    - `cyc` (cycles minus deadline), `ram` (biased Space 0 base), `pc`, `state`, `vregs`, `handler_base`, and `insn`
-5. **Direct in-place links.** Direct region jumps hold a target bytecode pointer that `set_jump` atomically patches in
-   place (`Ordering::Release`) because bytecode lives in read-write data memory. Computed jumps use inline leaf
-   `LinkDirectTbl` / `LinkHashedTbl` handlers with cold miss tailcalls.
+5. **Direct in-place links, return-address stack, and single-handler hooks.** Direct region jumps hold a target bytecode
+   pointer that `set_jump` atomically patches in place (`Ordering::Release`) because bytecode lives in read-write data
+   memory. With `Layout::limit()` (uncounted mode with `calls` and `stop`), `Leave::Call` pushes `(back_pc, ret_slot)`
+   onto an L1-hot 32-entry circular return-address stack in `DragoonInterpFrame` (patched in place by `Linker` and
+   cleared to `0` on invalidation), so `Leave::Return` skips both the `stop` check and the direct link table on a hit.
+   `Backend::compile_hook` compiles replacement hooks (`Hook::Call` / `Hook::CallRanges` / `dragoon_hook_call_ranges`)
+   into a single `HookCallReturnLimit` handler that syncs only the hook's declared state byte ranges (`reads ∪ writes`
+   before the call, `writes` after) and returns straight through the return-address stack.
 6. **Hot handler fast paths and out-of-line cold work.** Single-piece 32-bit range checks use a 1-compare, 0-frame-load
    check (`start = base + (lo - check_value); if (start > piece - len) cold`). Range check + dirty marks (`Tables2`)
    emit two unconditional marks with no loop when `end - lo1 <= 1 << shift`. Inline checked and dirty stores mark both
@@ -60,43 +68,45 @@ bytecode into read-write data memory (`Backend::executable() == false`).
    marks, write-gather pipe, fast-store, `FastWindow`, MSR, hooks, `precompile`, and emulator-supplied `chains`.
 10. **Exact.** Verified bit-for-bit against the reference interpreters across `dragoon-interp`, `dragoon-ppc` (plain,
     pinned, 4-core self-modifying + atomic `lwarx`/`stwcx.`, engine hooks/flushes), `dragoon-mips` (plain, pinned, edge
-    cases), and `dragoon-capi`, plus 26 deliberate mutants in `tools/mutants.py`.
+    cases), and `dragoon-capi`, plus 34 deliberate interpreter/uncount mutants in `tools/mutants.py`.
 
 ## Measurements
 
 ### Real-game 32-bit PowerPC rollback replay benchmark (Emissary, 3 alternating rounds per replay)
 
-Measured on x86-64 (pinned cores `8-15,24-31`, rollback distance 4, frames `[600, 2400)`, 3 alternating rounds of
-`dragoon-x64` JIT vs `dragoon-interp` with emulator-owned 340 2-op + 45 3-op direct chains and pure-leaf HLEs; mean
-with min–max range across rounds).
+Measured on x86-64 (rollback distance 4, frames `[600, 2400)`, 3 alternating rounds of `dragoon-x64` JIT vs
+`dragoon-interp` with emulator-owned 345 2-op + 50 3-op direct chains and partial-sync pure-leaf HLEs; mean with
+min–max range across rounds).
 
 **Status against the 2.5× goal:** **not yet met on game code.** Two different measures are reported below:
 
 1. **Measured-frame simulation time (`[600, 2400)`):** reflects game execution directly. Across the three replays the
-   interpreter is **3.85×** slower than `dragoon-x64` on full rollback updates (**3.53×** on shown frames, **4.38×** on
-   resimulated frames). Resimulated frames account for ~62% of the interpreter's update time and have the largest gap,
-   making them the primary target for further work. Reaching 2.5× on updates (~7.4 ms mean) still requires ~35% speedup.
+   interpreter is **3.28×** slower than `dragoon-x64` on full rollback updates (**3.01×** on shown frames, **3.85×** on
+   resimulated frames), down from 3.85× / 3.53× / 4.38× prior to cross-block coalescing, `Live::Nowhere`, the return
+   stack + uncounted loop-only polls, partial-sync single-handler hooks, and refreshed chains. Resimulated frames
+   account for ~60% of the interpreter's update time and remain the largest gap; reaching 2.5× on updates still requires
+   ~24% further speedup.
 2. **Whole-process `perf stat` user cycles:** counts the entire process from launch through exit, including boot,
-   loading, and shared non-CPU work that costs the same in both engines, so its ratio (**2.075×**) understates the
+   loading, and shared non-CPU work that costs the same in both engines, so its ratio (**1.912×**) understates the
    interpreter's overhead on game code alone.
 
 #### Frame times during measured gameplay (`[600, 2400)`)
 
-| Replay | `x64` update (ms) | `interp` update (ms) | Update ratio | Shown ratio | Resim ratio | `interp` p95 (ms) | Updates > 16.67 ms | Checksum mismatches |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `8175b1a7dd5d` | 2.744 (2.732–2.752) | 10.601 (10.594–10.617) | **3.86×** | 3.61× | 4.33× | 14.09 (14.07–14.12) | 0.54% (0.44–0.61%) | 0 / 6,832 |
-| `9cd3ced6f809` | 3.014 (3.007–3.027) | 11.630 (11.626–11.634) | **3.86×** | 3.52× | 4.37× | 15.36 (15.34–15.41) | 2.70% (2.67–2.72%) | 0 / 6,799 |
-| `a7126322e6c0` | 3.090 (3.086–3.097) | 11.868 (11.865–11.871) | **3.84×** | 3.46× | 4.44× | 16.87 (16.81–16.95) | 5.59% (5.44–5.72%) | 0 / 6,799 |
-| **geometric mean** | — | — | **3.85×** | **3.53×** | **4.38×** | — | — | **0 / 20,430** |
+| Replay | `x64` update (ms) | `interp` update (ms) | Update ratio | Shown ratio | Resim ratio | `interp` p95 (ms) | Checksum mismatches |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `8175b1a7dd5d` | 3.244 (3.231–3.267) | 10.655 (10.583–10.786) | **3.28×** | 3.08× | 3.80× | 14.55 (14.24–14.85) | 0 / 6,829 |
+| `9cd3ced6f809` | 3.583 (3.466–3.681) | 11.817 (11.657–12.038) | **3.30×** | 2.99× | 3.87× | 16.07 (15.60–16.80) | 0 / 6,827 |
+| `a7126322e6c0` | 3.625 (3.580–3.655) | 11.835 (11.725–11.906) | **3.26×** | 2.97× | 3.89× | 16.62 (16.48–16.77) | 0 / 6,814 |
+| **geometric mean** | — | — | **3.28×** | **3.01×** | **3.85×** | — | **0 / 20,470** |
 
 #### Whole-process `perf stat` counters (includes boot and shared work)
 
-| Replay | `x64` cycles | `interp` cycles | Whole-process ratio | `interp` branch misses | `interp` shown / resim (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `8175b1a7dd5d` | 79.86B (79.21–81.05B) | 167.41B (167.32–167.54B) | 2.096× | 1.865B (1.861–1.868B) | 3.792 / 2.190 |
-| `9cd3ced6f809` | 88.57B (88.38–88.67B) | 181.61B (180.80–182.92B) | 2.051× | 1.983B (1.977–1.990B) | 4.121 / 2.419 |
-| `a7126322e6c0` | 88.85B (88.66–89.18B) | 184.65B (184.49–184.75B) | 2.078× | 2.080B (2.079–2.081B) | 4.171 / 2.476 |
-| **geometric mean** | — | — | 2.075× | — | — |
+| Replay | `x64` cycles | `interp` cycles | Whole-process ratio | `interp` shown / resim (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| `8175b1a7dd5d` | 99.03B (97.48–99.89B) | 189.28B (187.08–191.37B) | 1.911× | 4.005 / 2.115 |
+| `9cd3ced6f809` | 108.43B (104.77–110.37B) | 208.27B (206.05–212.60B) | 1.921× | 4.469 / 2.346 |
+| `a7126322e6c0` | 109.24B (107.59–110.38B) | 208.11B (207.12–208.61B) | 1.905× | 4.439 / 2.363 |
+| **geometric mean** | — | — | 1.912× | — |
 
 ### Microbenchmarks (16 alternating layouts, baseline before direct shadowing & emulator chains)
 

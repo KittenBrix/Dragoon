@@ -82,12 +82,24 @@ const OWN: u64 = 1;
 pub const INTERPRET: u32 = 0;
 
 /// What the emulator has at a pc instead of guest code.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Hook {
     /// [`Engine::run`] comes back with this reason, which is neither 0 nor [`u32::MAX`]. The emulator may do anything then.
     Stop(u32),
     /// Compiled code calls a function. That is quicker, but the function may do less.
     Call(Replacement, *mut c_void),
+    /// Like [`Self::Call`], declaring which `(offset, size)` byte ranges of `state` the function reads and writes.
+    /// `None` on either side means all state registers may be read/written.
+    CallRanges {
+        /// The replacement function.
+        function: Replacement,
+        /// Its first argument.
+        user: *mut c_void,
+        /// Byte ranges of `state` read by `function` (`None` = all).
+        reads: Option<Arc<[(u32, u32)]>>,
+        /// Byte ranges of `state` written by `function` (`None` = all).
+        writes: Option<Arc<[(u32, u32)]>>,
+    },
 }
 
 // The emulator promises that the function can be called on every thread that runs the guest.

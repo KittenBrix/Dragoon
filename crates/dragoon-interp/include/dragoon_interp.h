@@ -327,6 +327,14 @@ typedef struct DragoonInterpSetup {
     uint32_t shadow_reg_count;
 } DragoonInterpSetup;
 
+/* Return-address stack entry for fast predicted guest returns (`Layout::limit()`). */
+typedef struct DragoonRasEntry {
+    uint64_t pc;
+    const uint64_t *ret_slot;
+} DragoonRasEntry;
+
+#define DRAGOON_INTERP_RAS_SIZE 32u
+
 /* Stack-allocated execution frame; `vregs` passed to handlers points to `frame.vregs[0]`.
  * Pre-resolved Space-0 masks/table pointers sit directly below `vregs[0]` for single-load access. */
 typedef struct DragoonInterpFrame {
@@ -344,11 +352,15 @@ typedef struct DragoonInterpFrame {
     uint8_t *s0_dirty_ptr;
     uintptr_t s0_dirty_biased; /* (uintptr_t)s0_dirty_ptr - (s0_check_value >> s0_dirty_shift) */
     uint8_t s0_dirty_shift;    /* dedicated byte for fast dirty/checked store handlers */
-    uint8_t _s0_pad[7];
+    uint8_t ras_top;           /* next slot to write in `ras[]` (0..31) */
+    uint8_t ras_len;           /* valid entries in `ras[]` (0..32) */
+    uint8_t _s0_pad[5];
     uint64_t s0_tbl_info; /* [7:0]=prot_shift, [15:8]=dirty_shift, [31:16]=dirty_beyond, [32]=has_prot, [33]=has_dirty */
     uint64_t vregs[DRAGOON_INTERP_VREGS];
     /* 16-byte aligned inline vector slots. */
     uint8_t vecs[DRAGOON_INTERP_VEC_REGS * 16];
+    /* Return-address stack (pushed by Leave::Call, popped by Leave::Return). */
+    DragoonRasEntry ras[DRAGOON_INTERP_RAS_SIZE];
 } DragoonInterpFrame;
 
 static inline DragoonInterpFrame *di_frame(uint64_t *vregs) {

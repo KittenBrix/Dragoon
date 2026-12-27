@@ -195,11 +195,11 @@ impl Backend for Compiler {
         let base_addr = memory.next();
         assert_eq!(base_addr % 8, 0, "bytecode arena must be 8-byte aligned");
 
-        // Initialize every direct link word to point to its own unlinked exit stub.
+        // Initialize every direct link word to point to its own unlinked exit stub (or 0 for RAS return slots).
         let mut jumps = Vec::with_capacity(lowered.jumps.len());
         for &(pc, patch_word, exit_word) in &lowered.jumps {
             let at = base_addr + patch_word * 8;
-            let exit = base_addr + exit_word * 8;
+            let exit = if exit_word == usize::MAX { 0 } else { base_addr + exit_word * 8 };
             lowered.code[patch_word] = exit as u64;
             jumps.push(Jump { pc, at, exit, set: set_jump });
         }
@@ -227,5 +227,106 @@ impl Backend for Compiler {
             landings: vec![],
             tables: Box::new(lowered.tables),
         }
+    }
+
+    fn compile_hook(
+        &mut self,
+        pc: u64,
+        original_pc: u64,
+        function: unsafe extern "C" fn(*mut std::ffi::c_void, *mut u8, u64) -> u64,
+        user: *mut std::ffi::c_void,
+        reads: Option<&[(u32, u32)]>,
+        writes: Option<&[(u32, u32)]>,
+        memory: &mut Memory,
+    ) -> Option<Region> {
+        let layout = &self.setup.setup.layout;
+        if layout.limit().is_none()
+            || !layout.patch
+            || !matches!(layout.links, Some(dragoon_runtime::Links::Direct(ref d)) if !d.twice)
+        {
+            return None;
+        }
+        let start = Instant::now();
+        // Flush `reads ∪ writes` before the hook so conditionally-written registers stay exact
+        // even if the hook leaves them untouched or returns ORIGINAL.
+        let (store_runs, flush_pin) = self.setup.shadow_runs_for(reads, writes);
+        let (load_runs, reload_pin) = self.setup.shadow_runs_for(writes, Some(&[]));
+
+        let exits = Box::new([
+            dragoon_runtime::Exit {
+                why: dragoon_runtime::Why::Left(dragoon_ir::ir::Leave::Call(dragoon_runtime::NO_NEXT)),
+                pc: Some(original_pc),
+                next: Some(dragoon_runtime::NO_NEXT),
+                cycles: 0,
+            },
+            dragoon_runtime::Exit {
+                why: dragoon_runtime::Why::Left(dragoon_ir::ir::Leave::Return),
+                pc: None,
+                next: Some(dragoon_runtime::NO_NEXT),
+                cycles: 0,
+            },
+            dragoon_runtime::Exit {
+                why: dragoon_runtime::Why::Deadline,
+                pc: None,
+                next: Some(dragoon_runtime::NO_NEXT),
+                cycles: 0,
+            },
+        ]);
+
+        let hook = Box::new(tables::CHookCall {
+            fn_ptr: function as *const std::ffi::c_void,
+            user,
+            pc,
+            store_runs: store_runs.as_ptr(),
+            load_runs: load_runs.as_ptr(),
+            orig_exit: (&raw const exits[0]).cast(),
+            ret_exit: (&raw const exits[1]).cast(),
+            poll_exit: (&raw const exits[2]).cast(),
+            store_run_count: store_runs.len() as u32,
+            load_run_count: load_runs.len() as u32,
+            flush_pin0: u8::from(flush_pin[0]),
+            flush_pin1: u8::from(flush_pin[1]),
+            reload_pin0: u8::from(reload_pin[0]),
+            reload_pin1: u8::from(reload_pin[1]),
+        });
+        let hook_ptr = (&raw const *hook) as usize as u64;
+        let tables = tables::HookRegionTables {
+            _setup: self.setup.clone(),
+            _exits: exits,
+            _store_runs: store_runs,
+            _load_runs: load_runs,
+            hook,
+        };
+        let table_bytes = tables.size_bytes();
+
+        let base_addr = memory.next();
+        assert_eq!(base_addr % 8, 0, "bytecode arena must be 8-byte aligned");
+        let code: [u64; 4] = [
+            self.setup.c_ptr() as u64,
+            ops::enc_raw(self.setup.op_enc[ops::Op::HookCallReturnLimit as usize], 0, 0, 0),
+            hook_ptr,
+            0, // patched by Linker for `original_pc`
+        ];
+        let bytes = unsafe { std::slice::from_raw_parts(code.as_ptr().cast::<u8>(), 32) };
+        memory.add(bytes);
+
+        let cost = Cost {
+            lower: std::time::Duration::ZERO,
+            codegen: start.elapsed(),
+            registers: std::time::Duration::ZERO,
+            insts: 1,
+            bytes: 32,
+            tables: table_bytes,
+        };
+
+        Some(Region {
+            address: base_addr,
+            entries: vec![(pc, base_addr + 8)],
+            assumptions: vec![],
+            cost,
+            jumps: vec![Jump { pc: original_pc, at: base_addr + 24, exit: 0, set: set_jump }],
+            landings: vec![],
+            tables: Box::new(tables),
+        })
     }
 }

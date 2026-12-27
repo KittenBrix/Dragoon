@@ -10,7 +10,7 @@ mod ppc;
 
 pub use arm64::*;
 use dragoon_engine::{Begin, Config, Decoder, Engine, Event, Fetch, Hook, Replacement};
-use dragoon_ir::Shape;
+use dragoon_ir::{Live, Shape};
 use dragoon_runtime::faults::Guarded;
 use dragoon_runtime::os::Sparse;
 use dragoon_runtime::{Direct, Exit, Handlers, Layout, Links, Loaded, Why};
@@ -348,7 +348,7 @@ fn interp_slow(
         links: Some(Links::Direct(Direct { table: at.table, start, count: 1 << 30, shift: 2, twice: false })),
         patch: true,
         counts: !options.uncounted,
-        calls: None,
+        calls: (at.calls != 0).then_some(at.calls),
     };
     let handlers = match &slow {
         Some(_) => Handlers { load: capi_slow_load, store: capi_slow_store, helpers },
@@ -369,7 +369,7 @@ fn interp_slow(
         layout: layout.clone(),
         handlers,
         fetch: (options.fetch, options.user),
-        shape: Shape::BEST,
+        shape: Shape { live: Live::Nowhere, ..Shape::BEST },
         polls: None,
         isolated: options.isolated,
         memory: options.memory as usize,
@@ -455,6 +455,42 @@ pub extern "C" fn dragoon_hook_stop(engine: &Engine, pc: u64, reason: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn dragoon_hook_call(engine: &Engine, pc: u64, function: Replacement, user: *mut c_void) {
     engine.hook(pc, Some(Hook::Call(function, user)));
+}
+
+/// A byte range inside `state`, for [`dragoon_hook_call_ranges`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs, reason = "the header has them")]
+pub struct StateRange {
+    pub offset: u32,
+    pub size: u32,
+}
+
+/// Puts a hook at a pc that calls a function, declaring which byte ranges of `state` it reads and writes.
+///
+/// # Safety
+/// `reads` (if non-null) must point to `read_count` valid [`StateRange`]s; same for `writes` / `write_count`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dragoon_hook_call_ranges(
+    engine: &Engine,
+    pc: u64,
+    function: Replacement,
+    user: *mut c_void,
+    reads: *const StateRange,
+    read_count: usize,
+    writes: *const StateRange,
+    write_count: usize,
+) {
+    let to_arc = |ptr: *const StateRange, count: usize| -> Option<std::sync::Arc<[(u32, u32)]>> {
+        if ptr.is_null() {
+            return None;
+        }
+        let slice = if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, count) } };
+        Some(slice.iter().map(|r| (r.offset, r.size)).collect())
+    };
+    let hook =
+        Hook::CallRanges { function, user, reads: to_arc(reads, read_count), writes: to_arc(writes, write_count) };
+    engine.hook(pc, Some(hook));
 }
 
 /// Takes a hook away.

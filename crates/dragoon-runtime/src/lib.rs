@@ -360,4 +360,22 @@ pub trait Backend {
 
     /// Compiles `f` into `memory`.
     fn compile(&mut self, f: &Function, memory: &mut Memory) -> Region;
+
+    /// Optional specialized compilation for a replacement-hook region that calls
+    /// `function(user, state, pc) -> next_pc` and only reads/writes the declared
+    /// byte ranges of `state` (`None` means the hook may touch any state register).
+    /// Returns `None` to fall back to standard IR compilation.
+    #[allow(clippy::too_many_arguments)]
+    fn compile_hook(
+        &mut self,
+        _pc: u64,
+        _original_pc: u64,
+        _function: unsafe extern "C" fn(*mut std::ffi::c_void, *mut u8, u64) -> u64,
+        _user: *mut std::ffi::c_void,
+        _reads: Option<&[(u32, u32)]>,
+        _writes: Option<&[(u32, u32)]>,
+        _memory: &mut Memory,
+    ) -> Option<Region> {
+        None
+    }
 }

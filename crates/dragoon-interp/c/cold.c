@@ -275,6 +275,20 @@ DRAGOON_INTERP_COLD uint64_t di_cold_exit(
     return (uint64_t)(uintptr_t)cold->runtime_exit;
 }
 
+DRAGOON_INTERP_COLD uint64_t di_hook_cold_exit(
+    const DragoonInterpSetup *setup, uint8_t *state, uint64_t *vregs, uint64_t pin0, uint64_t pin1,
+    uint64_t target_pc, int write_pc, const void *runtime_exit) {
+#ifdef DRAGOON_INTERP_PROFILE
+    g_di_prof_cold_exits++;
+#endif
+    di_shadow_store(setup, state, vregs);
+    flush_pins_to_state(setup, state, pin0, pin1);
+    if (write_pc) {
+        di_wr64(state + setup->off_pc, target_pc);
+    }
+    return (uint64_t)(uintptr_t)runtime_exit;
+}
+
 DRAGOON_INTERP_COLD void di_sync_cold(
     uint8_t *state, uint64_t *vregs, uint64_t acc_i, double acc_f,
     uint64_t *pin0, uint64_t *pin1, const DragoonColdExit *cold) {

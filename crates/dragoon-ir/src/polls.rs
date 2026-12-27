@@ -80,7 +80,7 @@ pub fn merge(f: &mut Function, least: f64) -> bool {
 
 /// Takes all counting of cycles out of a region, for emulators that have no use for it. Its polls are only there for other
 /// threads then, so whoever runs it must never let the deadline pass. `ends` says that the backend looks for them itself when it
-/// leaves a region: polls right before that go as well.
+/// leaves a region: polls right before that and polls not needed to break any loop go as well.
 pub fn uncount(f: &mut Function, ends: bool) {
     for b in &mut f.blocks {
         b.insts.retain(|v| !matches!(f.insts[v.0 as usize].op, Op::Tick(_)));
@@ -89,6 +89,75 @@ pub fn uncount(f: &mut Function, ends: bool) {
             (ends, &b.term, last)
         {
             b.insts.pop();
+        }
+    }
+    if ends && f.blocks.iter().any(|b| b.insts.iter().any(|v| matches!(f.insts[v.0 as usize].op, Op::Poll { .. }))) {
+        let n = f.blocks.len();
+        let has_poll: Vec<bool> = f
+            .blocks
+            .iter()
+            .map(|b| b.insts.iter().any(|v| matches!(f.insts[v.0 as usize].op, Op::Poll { .. })))
+            .collect();
+        // Identify blocks with a DFS back-edge (loop latches).
+        let mut state = vec![0u8; n];
+        let mut keep = vec![false; n];
+        for root in 0..n {
+            if state[root] != 0 {
+                continue;
+            }
+            let mut stack = vec![(root, 0usize)];
+            state[root] = 1;
+            while let Some((b, i)) = stack.pop() {
+                let Some(e) = f.blocks[b].term.edge(i) else {
+                    state[b] = 2;
+                    continue;
+                };
+                stack.push((b, i + 1));
+                let to = e.to.0 as usize;
+                if state[to] == 1 {
+                    if has_poll[b] {
+                        keep[b] = true;
+                    } else if has_poll[to] {
+                        keep[to] = true;
+                    }
+                } else if state[to] == 0 {
+                    state[to] = 1;
+                    stack.push((to, 0));
+                }
+            }
+        }
+        // Verify in O(V + E) that keeping only `keep` breaks every cycle (exact same check as `verify::polls`).
+        state.fill(0);
+        let mut cyclic = false;
+        'check: for root in 0..n {
+            if state[root] != 0 || keep[root] {
+                continue;
+            }
+            let mut stack = vec![(root, 0usize)];
+            state[root] = 1;
+            while let Some((b, i)) = stack.pop() {
+                let Some(e) = f.blocks[b].term.edge(i) else {
+                    state[b] = 2;
+                    continue;
+                };
+                stack.push((b, i + 1));
+                let to = e.to.0 as usize;
+                if state[to] == 1 {
+                    cyclic = true;
+                    break 'check;
+                }
+                if state[to] == 0 && !keep[to] {
+                    state[to] = 1;
+                    stack.push((to, 0));
+                }
+            }
+        }
+        if !cyclic {
+            for (i, b) in f.blocks.iter_mut().enumerate() {
+                if !keep[i] {
+                    b.insts.retain(|v| !matches!(f.insts[v.0 as usize].op, Op::Poll { .. }));
+                }
+            }
         }
     }
     f.snaps.iter_mut().for_each(|s| s.cycles = 0);

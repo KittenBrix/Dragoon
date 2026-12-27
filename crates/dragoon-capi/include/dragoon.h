@@ -334,8 +334,20 @@ dragoon_event dragoon_run_original(const dragoon_engine *engine, void *state);
 
 /* Puts a hook at `pc`. dragoon_run then comes back with this reason, which must be neither 0 nor UINT32_MAX. */
 void dragoon_hook_stop(const dragoon_engine *engine, uint64_t pc, uint32_t reason);
+/* A byte range inside the emulator's state structure, used by dragoon_hook_call_ranges. */
+typedef struct dragoon_state_range {
+    uint32_t offset;
+    uint32_t size;
+} dragoon_state_range;
+
 /* Puts a hook at `pc` that calls a function without leaving compiled code. */
 void dragoon_hook_call(const dragoon_engine *engine, uint64_t pc, dragoon_replacement function, void *user);
+/* Like dragoon_hook_call, declaring which byte ranges of `state` the replacement reads and writes.
+ * Backends that keep guest registers cached may sync only overlapping registers around the call.
+ * Passing NULL for `reads` or `writes` syncs all registers on that side. */
+void dragoon_hook_call_ranges(const dragoon_engine *engine, uint64_t pc, dragoon_replacement function, void *user,
+                              const dragoon_state_range *reads, size_t read_count,
+                              const dragoon_state_range *writes, size_t write_count);
 /* Takes the hook away. */
 void dragoon_unhook(const dragoon_engine *engine, uint64_t pc);
 

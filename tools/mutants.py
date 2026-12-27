@@ -792,6 +792,13 @@ BUGS = [
     ("interp: direct guest-register shadowing ignores live shadow Get", "interp/lower", "if old_r_alive {\n                            continue;\n                        }", "let _ = old_r_alive;"),
     ("interp: direct chaining skipped", "interp/lower", "if self.setup.chain2_map.is_empty() && self.setup.chain3_map.is_empty() {", "if true {"),
     ("interp: adjacency scheduling moves guest loads", "interp/lower", "fn is_pure_movable(op: &IrOp) -> bool {\n        matches!(\n            op,\n            IrOp::Bin(..)", "fn is_pure_movable(op: &IrOp) -> bool {\n        matches!(\n            op,\n            IrOp::Load { .. } | IrOp::Bin(..)"),
+    ("interp: cross-block coalescing ignores disagreeing branch exit", "interp/lower", "Term::Leave(_, snap) => {\n                            if !self.f.snap(*snap).1.iter().any(|&(sr, sv)| sr == r && sv == v) {\n                                ok = false;\n                            }\n                        }", "Term::Leave(_, snap) => {\n                            let _ = snap;\n                        }"),
+    ("interp: RAS return ignores target pc check", "interp/c/interp.c", "if (DRAGOON_INTERP_LIKELY(e->pc == target_pc)) {", "if (1) {"),
+    ("interp: RAS call skips stop check", "interp/c/interp.c", "if (DRAGOON_INTERP_UNLIKELY(__atomic_load_n(state + f->setup->off_stop, __ATOMIC_RELAXED) != 0)) {             \\\n            DRAGOON_INTERP_DISPATCH(pc + 3);", "if (0) {             \\\n            DRAGOON_INTERP_DISPATCH(pc + 3);"),
+    ("interp: partial-sync hook skips writes union on pre-flush", "interp/lib", "let (store_runs, flush_pin) = self.setup.shadow_runs_for(reads, writes);", "let (store_runs, flush_pin) = self.setup.shadow_runs_for(reads, Some(&[]));"),
+    ("interp: partial-sync hook skips load_runs after call", "interp/c/interp.c", "if (h->load_run_count != 0) {\n        di_hook_load_runs(h->load_runs, h->load_run_count, state, vregs);\n    }", "if (0 && h->load_run_count != 0) {\n        di_hook_load_runs(h->load_runs, h->load_run_count, state, vregs);\n    }"),
+    ("interp: tables2_v_off drops d0 offset", "interp/c/fused.h", "dirty[(rel + (uint32_t)di_b(insn)) >> shift] = 1;\n    dirty[(rel + (uint32_t)(uint16_t)(w >> 32)) >> shift] = 1;", "dirty[rel >> shift] = 1;\n    dirty[(rel + (uint32_t)(uint16_t)(w >> 32)) >> shift] = 1;"),
+    ("polls: uncount drops loop polls when ends is true", "ir/polls", "if !keep[i] {\n                    b.insts.retain(|v| !matches!(f.insts[v.0 as usize].op, Op::Poll { .. }));\n                }", "if true {\n                    b.insts.retain(|v| !matches!(f.insts[v.0 as usize].op, Op::Poll { .. }));\n                }"),
 ]
 
 # The same, for code that only Windows runs.
@@ -834,7 +841,7 @@ def attempt(copy, bug):
         cargo += ["--test", "vectors", "--test", "engine"]
     if "arm64" in crates:
         cargo += ["--test", "known"]
-    if any(w in name for w in ["claims a place", "pieces of", "a hooked instruction", "nobody counts", "nobody has", "nobody looks there", "quick", "does not look"]):
+    if any(w in name for w in ["claims a place", "pieces of", "a hooked instruction", "nobody counts", "nobody has", "nobody looks there", "quick", "does not look", "uncount"]):
         cargo += ["--test", "engine"]
     if (
         "whole table" in name
@@ -884,6 +891,10 @@ def attempt(copy, bug):
             "dirty_marks_cross_block_beyond_zero",
             "tables_check_two_mark_limit",
             "fwiden_edge_cases_and_two_nans",
+            "cross_block_writeback_coalescing",
+            "ras_call_return_and_invalidation_limit",
+            "hook_call_ranges_partial_sync_and_original",
+            "tables2_v_off_and_standalone_tables2",
             "interpreter_names_no_guest",
         ],
     }.get(crate, [])

@@ -1232,6 +1232,697 @@ fn fwiden_edge_cases_and_two_nans() {
     }
 }
 
+/// Tests cross-block write-back coalescing:
+/// 1. Value defined before a branch and written to a shadowed reg on both sides is exact.
+/// 2. Value defined before a branch where one side leaves the shadowed reg unchanged (not written
+///    in its leave snapshot) must NOT overwrite the shadowed reg's old value!
+#[test]
+fn cross_block_writeback_coalescing() {
+    #[repr(C)]
+    struct S {
+        r0: u32,
+        r1: u32,
+        r2: u32,
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+    }
+    let guest = Guest {
+        regs: vec![
+            RegDesc { name: "r0".into(), ty: Type::I32, offset: offset_of!(S, r0) as u32 },
+            RegDesc { name: "r1".into(), ty: Type::I32, offset: offset_of!(S, r1) as u32 },
+            RegDesc { name: "r2".into(), ty: Type::I32, offset: offset_of!(S, r2) as u32 },
+        ],
+        ..Default::default()
+    };
+    let layout = Layout {
+        cycles: offset_of!(S, cycles) as i32,
+        deadline: offset_of!(S, deadline) as i32,
+        pc: offset_of!(S, pc) as i32,
+        next: offset_of!(S, next) as i32,
+        bases: vec![],
+        stop: None,
+        links: None,
+        patch: false,
+        counts: true,
+        calls: None,
+    };
+    unsafe extern "C" fn load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
+        unreachable!()
+    }
+    unsafe extern "C" fn store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
+        unreachable!()
+    }
+    let setup =
+        Setup { guest: guest.clone(), layout: layout.clone(), handlers: Handlers { load, store, helpers: vec![] } };
+    let mut comp = Compiler::new(setup, Tuning::default());
+    let mut mem = Memory::new_data(1 << 20);
+    let entry = comp.entry(&mut mem);
+
+    // Function 1: `v = r1 + 7`; branch on `r0 == 0`:
+    //   taken: write r2 = v, leave
+    //   fallthrough: leave WITHOUT writing r2 (r2 must keep its old value!)
+    let mut b = Builder::new(&guest, 0);
+    let r0 = b.read(Reg(0));
+    let r1 = b.read(Reg(1));
+    let v = b.bin_imm(Bin::Add, r1, 7);
+    let zero = b.iconst(Type::I32, 0);
+    let cond = b.cmp(Cmp::Eq, r0, zero);
+    let (yes, no) = (b.block(), b.block());
+    b.branch(cond, yes, no);
+    b.switch(yes);
+    b.write(Reg(2), v);
+    b.at(4);
+    b.leave(Leave::Jump);
+    b.switch(no);
+    b.at(8);
+    b.leave(Leave::Jump);
+    let reg = comp.compile(&b.finish(), &mut mem);
+
+    // Taken path: r2 becomes r1 + 7 = 17.
+    let mut s = S { r0: 0, r1: 10, r2: 99, cycles: 0, deadline: 100, pc: 0, next: NO_NEXT };
+    unsafe { entry.run(&reg, (&raw mut s).cast(), &layout) };
+    assert_eq!(s.r2, 17);
+
+    // Fallthrough path: r2 MUST remain 99 (cross-block coalescing must not clobber r2!).
+    let mut s = S { r0: 1, r1: 10, r2: 99, cycles: 0, deadline: 100, pc: 0, next: NO_NEXT };
+    unsafe { entry.run(&reg, (&raw mut s).cast(), &layout) };
+    assert_eq!(s.r2, 99, "cross-block coalescing clobbered shadowed reg on disagreeing branch");
+}
+
+/// Tests `Layout::limit()` return-address stack (`Leave::Call`, `Leave::Return`),
+/// mismatched returns, RAS depth > 32 wraparound, and `stop` check on calls.
+#[test]
+fn ras_call_return_and_invalidation_limit() {
+    use dragoon_engine::{Config, Context, Decoder, Engine, Event};
+    use dragoon_ir::{Around, Function, Shape};
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct S {
+        r0: u32, // depth counter / arg
+        r1: u32, // accumulator
+        lr: u64, // return address
+        _pad: [u8; 7],
+        stop: u8,
+        calls: u64,
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+        table: *mut u64,
+    }
+    let guest = Guest {
+        regs: vec![
+            RegDesc { name: "r0".into(), ty: Type::I32, offset: offset_of!(S, r0) as u32 },
+            RegDesc { name: "r1".into(), ty: Type::I32, offset: offset_of!(S, r1) as u32 },
+            RegDesc { name: "lr".into(), ty: Type::I64, offset: offset_of!(S, lr) as u32 },
+        ],
+        ..Default::default()
+    };
+
+    // Tiny synthetic ISA:
+    //   0x100: recursive countdown: if r0 == 0 { ret lr } else { r0 -= 1; r1 += 1; call 0x100 (back 0x104) }
+    //   0x104: ret lr (returns to whatever lr holds — exercises deep RAS wrap > 32!)
+    //   0x200: call 0x208 (back 0x204)
+    //   0x204: r1 += 100; leave Stop(1)
+    //   0x208: override lr = 0x20c (mismatched return target!); return lr
+    //   0x20c: r1 += 7; leave Stop(2)
+    //   0x300: call 0x304 (back 0x304) — infinite call loop stopped via `stop = 1`
+    //   0x304: call 0x300 (back 0x300)
+    struct MiniDec(Guest);
+    impl Decoder for MiniDec {
+        fn guest(&self) -> Guest {
+            self.0.clone()
+        }
+        unsafe fn context(&self, _: *const u8) -> Context {
+            Context::default()
+        }
+        fn lift(
+            &self,
+            g: &Guest,
+            _: &dyn Fn(u64) -> Option<u32>,
+            _: &Around,
+            _: Option<&Context>,
+            pc: u64,
+            _: Shape,
+        ) -> Function {
+            let mut b = Builder::new(g, pc);
+            match pc {
+                0x100 => {
+                    let r0 = b.read(Reg(0));
+                    let zero = b.iconst(Type::I32, 0);
+                    let z = b.cmp(Cmp::Eq, r0, zero);
+                    let (base, rec) = (b.block(), b.block());
+                    b.branch(z, base, rec);
+                    b.switch(base);
+                    let lr = b.read(Reg(2));
+                    b.poll_at(lr);
+                    b.leave_to(Leave::Return, lr);
+                    b.switch(rec);
+                    let r0n = b.bin_imm(Bin::Sub, r0, 1);
+                    let r1 = b.read(Reg(1));
+                    let r1n = b.bin_imm(Bin::Add, r1, 1);
+                    b.write(Reg(0), r0n);
+                    b.write(Reg(1), r1n);
+                    let ret_pc = b.iconst(Type::I64, 0x104);
+                    b.write(Reg(2), ret_pc);
+                    b.at(0x100);
+                    b.poll();
+                    b.leave(Leave::Call(0x104));
+                }
+                0x104 => {
+                    let r1 = b.read(Reg(1));
+                    let r1n = b.bin_imm(Bin::Add, r1, 10);
+                    b.write(Reg(1), r1n);
+                    let done = b.iconst(Type::I64, 0x108);
+                    b.poll_at(done);
+                    b.leave_to(Leave::Return, done);
+                }
+                0x108 => {
+                    b.at(0x108);
+                    b.leave(Leave::Stop(1));
+                }
+                0x200 => {
+                    let ret_pc = b.iconst(Type::I64, 0x204);
+                    b.write(Reg(2), ret_pc);
+                    b.at(0x208);
+                    b.poll();
+                    b.leave(Leave::Call(0x204));
+                }
+                0x204 => {
+                    let r1 = b.read(Reg(1));
+                    let r1n = b.bin_imm(Bin::Add, r1, 100);
+                    b.write(Reg(1), r1n);
+                    b.at(0x204);
+                    b.leave(Leave::Stop(1));
+                }
+                0x208 => {
+                    // When r0 == 0: normal matched return to caller (0x204), linking 0x204's ret_slot.
+                    // When r0 != 0: mismatched return to 0x20c instead of caller's 0x204!
+                    let r0 = b.read(Reg(0));
+                    let zero = b.iconst(Type::I32, 0);
+                    let is_zero = b.cmp(Cmp::Eq, r0, zero);
+                    let (matched, mismatched) = (b.block(), b.block());
+                    b.branch(is_zero, matched, mismatched);
+                    b.switch(matched);
+                    let lr = b.read(Reg(2));
+                    b.poll_at(lr);
+                    b.leave_to(Leave::Return, lr);
+                    b.switch(mismatched);
+                    let other = b.iconst(Type::I64, 0x20c);
+                    b.write(Reg(2), other);
+                    let to = b.read(Reg(2));
+                    b.poll_at(to);
+                    b.leave_to(Leave::Return, to);
+                }
+                0x20c => {
+                    let r1 = b.read(Reg(1));
+                    let r1n = b.bin_imm(Bin::Add, r1, 7);
+                    b.write(Reg(1), r1n);
+                    b.at(0x20c);
+                    b.leave(Leave::Stop(2));
+                }
+                0x300 => {
+                    // When r0 == 0: call 0x304 (links 0x300 -> 0x304); when r0 == 1: stop after linking.
+                    let r0 = b.read(Reg(0));
+                    let zero = b.iconst(Type::I32, 0);
+                    let z = b.cmp(Cmp::Eq, r0, zero);
+                    let (go, done) = (b.block(), b.block());
+                    b.branch(z, go, done);
+                    b.switch(go);
+                    b.at(0x304);
+                    b.poll();
+                    b.leave(Leave::Call(0x304));
+                    b.switch(done);
+                    b.at(0x300);
+                    b.leave(Leave::Stop(3));
+                }
+                0x304 => {
+                    // When r0 == 0: decrement r0? No, if r0 == 2, stop (links 0x300 -> 0x304 first!).
+                    // If r0 == 0: increment r1 and call 0x300 (links 0x304 -> 0x300!).
+                    let r0 = b.read(Reg(0));
+                    let two = b.iconst(Type::I32, 2);
+                    let is_two = b.cmp(Cmp::Eq, r0, two);
+                    let (stop_b, loop_b) = (b.block(), b.block());
+                    b.branch(is_two, stop_b, loop_b);
+                    b.switch(stop_b);
+                    b.at(0x304);
+                    b.leave(Leave::Stop(4));
+                    b.switch(loop_b);
+                    let r1 = b.read(Reg(1));
+                    let r1n = b.bin_imm(Bin::Add, r1, 1);
+                    b.write(Reg(1), r1n);
+                    b.at(0x300);
+                    b.poll();
+                    b.leave(Leave::Call(0x300));
+                }
+                _ => {
+                    b.at(pc);
+                    b.leave(Leave::Stop(99));
+                }
+            }
+            b.finish()
+        }
+    }
+
+    unsafe extern "C" fn fetch(_: *mut c_void, pc: u64, word: *mut u32) -> bool {
+        if matches!(pc, 0x100 | 0x104 | 0x108 | 0x200 | 0x204 | 0x208 | 0x20c | 0x300 | 0x304) {
+            unsafe { *word = pc as u32 };
+            true
+        } else {
+            false
+        }
+    }
+    unsafe extern "C" fn load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
+        unreachable!()
+    }
+    unsafe extern "C" fn store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
+        unreachable!()
+    }
+
+    let layout = Layout {
+        cycles: offset_of!(S, cycles) as i32,
+        deadline: offset_of!(S, deadline) as i32,
+        pc: offset_of!(S, pc) as i32,
+        next: offset_of!(S, next) as i32,
+        bases: vec![],
+        stop: Some(offset_of!(S, stop) as i32),
+        links: Some(Links::Direct(Direct {
+            table: offset_of!(S, table) as i32,
+            start: 0,
+            count: 0x400,
+            shift: 2,
+            twice: false,
+        })),
+        patch: true,
+        counts: false,
+        calls: Some(offset_of!(S, calls) as i32),
+    };
+    assert!(layout.limit().is_some());
+
+    let engine = Engine::new(
+        Box::new(MiniDec(guest)),
+        Config {
+            layout,
+            handlers: Handlers { load, store, helpers: vec![] },
+            fetch: (fetch, std::ptr::null_mut()),
+            shape: Shape::BEST,
+            polls: None,
+            isolated: false,
+            memory: 8 << 20,
+            threads: 0,
+            begin: None,
+            backend: Box::new(|setup| Box::new(Compiler::new(setup, Tuning::default()))),
+        },
+    );
+
+    // 1. Warm up 0x200 -> 0x208 -> 0x204 so 0x204 IS linked in 0x200's RAS ret_slot,
+    //    then run with r0 = 1 where 0x208 returns to 0x20c (mismatched target!): must reach 0x20c, NOT 0x204!
+    let mut s = S {
+        r0: 0,
+        r1: 0,
+        lr: 0,
+        _pad: [0; 7],
+        stop: 0,
+        calls: 0,
+        cycles: 0,
+        deadline: 0,
+        pc: 0x200,
+        next: NO_NEXT,
+        table: engine.table(),
+    };
+    assert_eq!(unsafe { engine.run((&raw mut s).cast()) }, Event::Hook(1));
+    assert_eq!(s.r1, 100);
+    s.r0 = 1;
+    s.r1 = 0;
+    s.pc = 0x200;
+    s.next = NO_NEXT;
+    assert_eq!(unsafe { engine.run((&raw mut s).cast()) }, Event::Hook(2));
+    assert_eq!(s.r1, 7, "mismatched return must NOT pop and jump to linked RAS top 0x204");
+
+    // 2. Deep call recursion (> 32 RAS depth) + matched RAS returns.
+    s.r0 = 40;
+    s.r1 = 0;
+    s.lr = 0x108;
+    s.pc = 0x100;
+    s.next = NO_NEXT;
+    assert_eq!(unsafe { engine.run((&raw mut s).cast()) }, Event::Hook(1));
+    assert_eq!(s.r1, 40 + 10);
+
+    // 3. Stop byte checked on LinkCallDirectLimit: first compile & link 0x300 <-> 0x304, then set stop=1!
+    s.r0 = 2;
+    s.pc = 0x304;
+    s.stop = 0;
+    s.next = NO_NEXT;
+    assert_eq!(unsafe { engine.run((&raw mut s).cast()) }, Event::Hook(4));
+    s.r0 = 1;
+    s.pc = 0x300;
+    s.next = NO_NEXT;
+    assert_eq!(unsafe { engine.run((&raw mut s).cast()) }, Event::Hook(3));
+    // Now both 0x300 and 0x304 are compiled and directly linked to each other!
+    s.r0 = 0;
+    s.r1 = 0;
+    s.pc = 0x300;
+    s.stop = 1;
+    s.next = NO_NEXT;
+    assert_eq!(unsafe { engine.run((&raw mut s).cast()) }, Event::Stopped);
+    assert_eq!(s.r1, 0, "stop=1 must stop BEFORE following linked call 0x300 -> 0x304");
+}
+
+/// Tests `Hook::CallRanges` partial register sync (including `reads ∪ writes` pre-flush on
+/// conditional writes, `load_runs` reload, and returning `ORIGINAL`).
+#[test]
+fn hook_call_ranges_partial_sync_and_original() {
+    use dragoon_engine::{Config, Context, Decoder, Engine, Event, Hook, ORIGINAL};
+    use dragoon_ir::{Around, Function, Shape};
+    use std::ffi::c_void;
+    use std::sync::Arc;
+
+    #[repr(C)]
+    struct S {
+        r0: u32, // untouched by hook
+        r1: u32, // read + written by hook
+        r2: u32, // in `writes` only, conditionally written (must NOT be clobbered by stale state!)
+        lr: u64,
+        _pad: [u8; 7],
+        stop: u8,
+        calls: u64,
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+        table: *mut u64,
+    }
+    let guest = Guest {
+        regs: vec![
+            RegDesc { name: "r0".into(), ty: Type::I32, offset: offset_of!(S, r0) as u32 },
+            RegDesc { name: "r1".into(), ty: Type::I32, offset: offset_of!(S, r1) as u32 },
+            RegDesc { name: "r2".into(), ty: Type::I32, offset: offset_of!(S, r2) as u32 },
+            RegDesc { name: "lr".into(), ty: Type::I64, offset: offset_of!(S, lr) as u32 },
+        ],
+        ..Default::default()
+    };
+
+    struct MiniDec(Guest);
+    impl Decoder for MiniDec {
+        fn guest(&self) -> Guest {
+            self.0.clone()
+        }
+        unsafe fn context(&self, _: *const u8) -> Context {
+            Context::default()
+        }
+        fn lift(
+            &self,
+            g: &Guest,
+            _: &dyn Fn(u64) -> Option<u32>,
+            _: &Around,
+            _: Option<&Context>,
+            pc: u64,
+            _: Shape,
+        ) -> Function {
+            let mut b = Builder::new(g, pc);
+            match pc {
+                0x100 => {
+                    // Mutate r0, r1, r2 inside vregs BEFORE calling hooked 0x108 (so `state` still holds old values!).
+                    let r0 = b.iconst(Type::I32, 0xAAAA);
+                    let r1 = b.read(Reg(1));
+                    let r1n = b.bin_imm(Bin::Add, r1, 1);
+                    let r2 = b.iconst(Type::I32, 0xBBBB);
+                    let ret_pc = b.iconst(Type::I64, 0x104);
+                    b.write(Reg(0), r0);
+                    b.write(Reg(1), r1n);
+                    b.write(Reg(2), r2);
+                    b.write(Reg(3), ret_pc);
+                    b.at(0x108);
+                    b.poll();
+                    b.leave(Leave::Call(0x104));
+                }
+                0x104 => {
+                    b.at(0x104);
+                    b.leave(Leave::Stop(1));
+                }
+                0x108 => {
+                    // Original body (used when hook returns ORIGINAL): r1 += 1000, return lr
+                    let r1 = b.read(Reg(1));
+                    let r1n = b.bin_imm(Bin::Add, r1, 1000);
+                    b.write(Reg(1), r1n);
+                    let lr = b.read(Reg(3));
+                    b.poll_at(lr);
+                    b.leave_to(Leave::Return, lr);
+                }
+                _ => {
+                    b.at(pc);
+                    b.leave(Leave::Stop(99));
+                }
+            }
+            b.finish()
+        }
+    }
+
+    unsafe extern "C" fn fetch(_: *mut c_void, pc: u64, word: *mut u32) -> bool {
+        if matches!(pc, 0x100 | 0x104 | 0x108) {
+            unsafe { *word = pc as u32 };
+            true
+        } else {
+            false
+        }
+    }
+    unsafe extern "C" fn load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
+        unreachable!()
+    }
+    unsafe extern "C" fn store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
+        unreachable!()
+    }
+    unsafe extern "C" fn partial_hook(_: *mut c_void, state: *mut u8, _: u64) -> u64 {
+        let s = unsafe { &mut *state.cast::<S>() };
+        if s.r1 == 100 {
+            return ORIGINAL;
+        }
+        // Only write r2 when r1 is even; when odd, leave r2 untouched!
+        if s.r1 % 2 == 0 {
+            s.r2 = 0xCCCC;
+        }
+        s.r1 += 50;
+        s.lr
+    }
+
+    let layout = Layout {
+        cycles: offset_of!(S, cycles) as i32,
+        deadline: offset_of!(S, deadline) as i32,
+        pc: offset_of!(S, pc) as i32,
+        next: offset_of!(S, next) as i32,
+        bases: vec![],
+        stop: Some(offset_of!(S, stop) as i32),
+        links: Some(Links::Direct(Direct {
+            table: offset_of!(S, table) as i32,
+            start: 0,
+            count: 0x400,
+            shift: 2,
+            twice: false,
+        })),
+        patch: true,
+        counts: false,
+        calls: Some(offset_of!(S, calls) as i32),
+    };
+    let engine = Engine::new(
+        Box::new(MiniDec(guest)),
+        Config {
+            layout,
+            handlers: Handlers { load, store, helpers: vec![] },
+            fetch: (fetch, std::ptr::null_mut()),
+            shape: Shape::BEST,
+            polls: None,
+            isolated: false,
+            memory: 8 << 20,
+            threads: 0,
+            begin: None,
+            backend: Box::new(|setup| Box::new(Compiler::new(setup, Tuning::default()))),
+        },
+    );
+
+    // Declare reads = {r1, lr}, writes = {r1, r2}. Notice r2 is NOT in reads, and r0 is in neither!
+    let reads: Arc<[(u32, u32)]> = Arc::from([(offset_of!(S, r1) as u32, 4), (offset_of!(S, lr) as u32, 8)]);
+    let writes: Arc<[(u32, u32)]> = Arc::from([(offset_of!(S, r1) as u32, 4), (offset_of!(S, r2) as u32, 4)]);
+    engine.hook(
+        0x108,
+        Some(Hook::CallRanges {
+            function: partial_hook,
+            user: std::ptr::null_mut(),
+            reads: Some(reads),
+            writes: Some(writes),
+        }),
+    );
+
+    // Case 1: r1 starts 10 -> becomes 11 (odd) -> hook does NOT write r2; r2 must stay 0xBBBB (not stale 0x1111)!
+    let mut s = S {
+        r0: 0x0000,
+        r1: 10,
+        r2: 0x1111,
+        lr: 0,
+        _pad: [0; 7],
+        stop: 0,
+        calls: 0,
+        cycles: 0,
+        deadline: 0,
+        pc: 0x100,
+        next: NO_NEXT,
+        table: engine.table(),
+    };
+    assert_eq!(unsafe { engine.run((&raw mut s).cast()) }, Event::Hook(1));
+    assert_eq!(s.r0, 0xAAAA);
+    assert_eq!(s.r1, 61);
+    assert_eq!(s.r2, 0xBBBB, "writes-only reg must not reload stale state value");
+
+    // Case 2: r1 starts 11 -> becomes 12 (even) -> hook writes r2 = 0xCCCC and r1 = 62!
+    s.r0 = 0;
+    s.r1 = 11;
+    s.r2 = 0x1111;
+    s.pc = 0x100;
+    s.next = NO_NEXT;
+    assert_eq!(unsafe { engine.run((&raw mut s).cast()) }, Event::Hook(1));
+    assert_eq!(s.r0, 0xAAAA);
+    assert_eq!(s.r1, 62);
+    assert_eq!(s.r2, 0xCCCC);
+
+    // Case 3: r1 starts 99 -> becomes 100 -> hook returns ORIGINAL -> runs guest 0x108 (r1 += 1000 = 1100)!
+    s.r0 = 0;
+    s.r1 = 99;
+    s.r2 = 0x1111;
+    s.pc = 0x100;
+    s.next = NO_NEXT;
+    assert_eq!(unsafe { engine.run((&raw mut s).cast()) }, Event::Hook(1));
+    assert_eq!(s.r0, 0xAAAA);
+    assert_eq!(s.r1, 1100);
+    assert_eq!(s.r2, 0xBBBB);
+}
+
+/// Tests `FusedCheckAddr32Tables2VOff` (`d0 != 0`) and standalone `CheckTables2V` / `CheckTables2P0`.
+#[test]
+fn tables2_v_off_and_standalone_tables2() {
+    #[repr(C)]
+    struct S {
+        base: u32,
+        pin_base: u32,
+        ram: *mut u8,
+        dirty: [u8; 8],
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+    }
+    let space = Space {
+        name: "ram".into(),
+        addr: Type::I32,
+        check_mask: 0xffff_ff00,
+        check_value: 0x8000_0000,
+        offset_mask: 0xff,
+        storage: Storage::Bytes,
+        unaligned: true,
+        margin: false,
+        guarded: false,
+        protect: None,
+        dirty: Some(ByteMap { base: Base::State, offset: offset_of!(S, dirty) as i32, shift: 6, beyond: 0 }),
+    };
+    let guest = Guest {
+        regs: vec![
+            RegDesc { name: "base".into(), ty: Type::I32, offset: offset_of!(S, base) as u32 },
+            RegDesc { name: "pin_base".into(), ty: Type::I32, offset: offset_of!(S, pin_base) as u32 },
+        ],
+        spaces: vec![space],
+        ..Default::default()
+    };
+    let layout = Layout {
+        cycles: offset_of!(S, cycles) as i32,
+        deadline: offset_of!(S, deadline) as i32,
+        pc: offset_of!(S, pc) as i32,
+        next: offset_of!(S, next) as i32,
+        bases: vec![offset_of!(S, ram) as i32],
+        stop: None,
+        links: None,
+        patch: false,
+        counts: true,
+        calls: None,
+    };
+    unsafe extern "C" fn load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
+        unreachable!()
+    }
+    unsafe extern "C" fn store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
+        unreachable!()
+    }
+    let setup =
+        Setup { guest: guest.clone(), layout: layout.clone(), handlers: Handlers { load, store, helpers: vec![] } };
+    let mut comp = Compiler::new(setup, Tuning { pinned: [Some(Reg(1)), None] });
+    let mut mem = Memory::new_data(1 << 20);
+    let entry = comp.entry(&mut mem);
+
+    let acc4 = Access { space: SpaceId(0), bytes: 4, big: true, signed: false };
+    // 1. FusedCheckAddr32Tables2VOff: Store at 64 + Store at 68 + Load at 0 ->
+    //    checks::merge emits ADJACENT Check(Address, 0..72) + Check(Tables, 64..72) right before Store at 64,
+    //    so d0 = 64 != 0! Must mark ONLY block 1 (not block 0!).
+    let mut b1 = Builder::new(&guest, 0);
+    let base = b1.read(Reg(0));
+    let val = b1.iconst(Type::I32, 0x1234);
+    b1.store(acc4, base, 64, val);
+    b1.store(acc4, base, 68, val);
+    let _lv = b1.load(acc4, Type::I32, base, 0);
+    b1.leave(Leave::Jump);
+    let mut f1 = b1.finish();
+    dragoon_ir::checks::merge(&guest, &mut f1, &|_| false);
+    assert!(f1.insts.iter().any(|i| matches!(i.op, Op::Check { ask: Ask::Tables, lo: 64, .. })));
+    let reg1 = comp.compile(&f1, &mut mem);
+
+    // 2. Standalone CheckTables2V + CheckTables2P0: put a pure load + branch in block 0 so
+    //    Check(Address) is hoisted to block 0 and Check(Tables) stands alone in block 1!
+    let mut b2 = Builder::new(&guest, 0);
+    let vbase = b2.read(Reg(0));
+    let pbase = b2.read(Reg(1));
+    let _l0 = b2.load(acc4, Type::I32, vbase, 0);
+    let _l1 = b2.load(acc4, Type::I32, vbase, 196);
+    let _l2 = b2.load(acc4, Type::I32, pbase, 0);
+    let _l3 = b2.load(acc4, Type::I32, pbase, 196);
+    let z0 = b2.iconst(Type::I32, 0);
+    let cond = b2.cmp(Cmp::Ne, vbase, z0);
+    let (yes, no) = (b2.block(), b2.block());
+    b2.branch(cond, yes, no);
+    b2.switch(yes);
+    b2.store(acc4, vbase, 60, z0);
+    b2.store(acc4, vbase, 64, z0);
+    b2.store(acc4, pbase, 124, z0);
+    b2.store(acc4, pbase, 128, z0);
+    b2.leave(Leave::Jump);
+    b2.switch(no);
+    b2.leave(Leave::Jump);
+    let mut f2 = b2.finish();
+    dragoon_ir::checks::merge(&guest, &mut f2, &|_| false);
+    assert!(
+        f2.blocks[yes.0 as usize].insts.iter().any(|v| matches!(f2.inst(*v).op, Op::Check { ask: Ask::Tables, .. }))
+    );
+    let reg2 = comp.compile(&f2, &mut mem);
+
+    let mut ram = [0u8; 256];
+    let mut s = S {
+        base: 0x8000_0000,
+        pin_base: 0x8000_0000,
+        ram: ram.as_mut_ptr(),
+        dirty: [0; 8],
+        cycles: 0,
+        deadline: 100,
+        pc: 0,
+        next: NO_NEXT,
+    };
+    let why = unsafe { entry.run(&reg1, (&raw mut s).cast(), &layout) };
+    assert_eq!(why, Why::Left(Leave::Jump));
+    assert_eq!((s.dirty[0], s.dirty[1], s.dirty[2]), (0, 1, 0), "d0=64 must mark block 1, not block 0");
+
+    // Standalone CheckTables2V (60..68 -> blocks 0,1) + CheckTables2P0 (124..132 -> blocks 1,2).
+    s.dirty = [0; 8];
+    let why = unsafe { entry.run(&reg2, (&raw mut s).cast(), &layout) };
+    assert_eq!(why, Why::Left(Leave::Jump));
+    assert_eq!((s.dirty[0], s.dirty[1], s.dirty[2], s.dirty[3]), (1, 1, 1, 0));
+}
+
 /// Keeps guests out of `dragoon-interp`.
 #[test]
 fn interpreter_names_no_guest() {

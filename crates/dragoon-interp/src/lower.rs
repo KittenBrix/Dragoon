@@ -201,7 +201,7 @@ impl<'a> Lowerer<'a> {
     fn compute_i16_jumps_safe(&mut self) {
         let mut bound = 0usize;
         for data in &self.f.blocks {
-            bound = bound.saturating_add(10);
+            bound = bound.saturating_add(14);
             for e in data.term.edges() {
                 bound = bound.saturating_add(e.args.len().saturating_mul(2));
             }
@@ -1632,10 +1632,31 @@ impl<'a> Lowerer<'a> {
         // snapshot that disagrees with `(r, v)`, and no overlapping read of old `r`, allocate `v` directly
         // into `VLoc::VReg(s)` so `Sync`/`Leave` emits ZERO copy ops!
         let mut coalesced_shadow = vec![false; ni];
+        let mut coalesced_spans: Vec<Vec<Vec<(u32, u32, u32)>>> = vec![Vec::new(); shadow_count];
+        let ranges_overlap = |ru: &[(u32, u32, u32)], rv: &[(u32, u32, u32)]| -> bool {
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < ru.len() && j < rv.len() {
+                let (bu, lou, hiu) = ru[i];
+                let (bv, lov, hiv) = rv[j];
+                if bu < bv {
+                    i += 1;
+                } else if bv < bu {
+                    j += 1;
+                } else {
+                    if (lou == 0 && lov == 0) || (lou < hiv && lov < hiu) {
+                        return true;
+                    }
+                    i += 1;
+                    j += 1;
+                }
+            }
+            false
+        };
         if use_exact_liveness && shadow_count > 0 {
             let guest = &self.setup.setup.guest;
             let mut sync_points: Vec<(u32, usize, Snap, u32)> = Vec::new();
             let mut exit_points: Vec<(u32, Snap)> = Vec::new();
+            let mut cross_cands: Vec<(Value, Reg, u8)> = Vec::new();
             for &b in &self.scratch.order {
                 if b == 0 && matches!(self.f.blocks[0].term, Term::Enter(_)) {
                     continue;
@@ -1670,20 +1691,12 @@ impl<'a> Lowerer<'a> {
                     for &(r, v) in self.f.snap(snap).1 {
                         let Some(s) = self.setup.reg_shadow[r.0 as usize] else { continue };
                         let idx = v.0 as usize;
-                        if claimed_slot[s as usize]
-                            || coalesced_shadow[idx]
+                        if coalesced_shadow[idx]
                             || !self.scratch.needed[idx]
                             || self.scratch.cold_only[idx]
-                            || val_blk[idx] != b
-                            || def_k[idx] <= barrier_k
-                            || def_k[idx] >= sync_k
                             || zext_root[idx] != idx
                             || has_alias[idx]
-                            || last_use[idx] > sync_pt
                         {
-                            continue;
-                        }
-                        if (live_out[b * words + (idx >> 6)] & (1u64 << (idx & 63))) != 0 {
                             continue;
                         }
                         let inst = self.f.inst(v);
@@ -1694,6 +1707,19 @@ impl<'a> Lowerer<'a> {
                             )
                             || (self.op_can_leave(&inst.op) && !matches!(inst.op, IrOp::Load { .. }))
                         {
+                            continue;
+                        }
+                        if val_blk[idx] != b
+                            || def_k[idx] <= barrier_k
+                            || def_k[idx] >= sync_k
+                            || last_use[idx] > sync_pt
+                            || (live_out[b * words + (idx >> 6)] & (1u64 << (idx & 63))) != 0
+                        {
+                            // Candidate for cross-block / post-sync write-back coalescing below.
+                            cross_cands.push((v, r, s));
+                            continue;
+                        }
+                        if claimed_slot[s as usize] {
                             continue;
                         }
                         // An intervening exit (`Poll`/`Check`/`Guard`/`Load`/`Store`) is only a barrier for `(r, v)`
@@ -1718,8 +1744,158 @@ impl<'a> Lowerer<'a> {
                         self.scratch.locs[idx] = VLoc::VReg(s);
                         coalesced_shadow[idx] = true;
                         claimed_slot[s as usize] = true;
+                        coalesced_spans[s as usize].push(ranges[idx].clone());
                     }
                 }
+            }
+
+            // Cross-block & post-sync write-back coalescing (capped forward CFG walk per candidate -> O(N) total):
+            // Allows a value `v` defined before a branch to live directly in `r`'s shadow slot `s` when every
+            // path forward until `r` is synced/overwritten agrees with `(r, v)` on all exits and nothing reads
+            // old `r` or clobbers slot `s` while `v` is live.
+            const MAX_WALK_BLOCKS: usize = 24;
+            cross_cands.sort_unstable_by_key(|&(v, r, _)| (v.0, r.0));
+            cross_cands.dedup();
+            let mut walk_queue: Vec<usize> = Vec::with_capacity(MAX_WALK_BLOCKS);
+            let mut walk_spans: Vec<(u32, u32, u32)> = Vec::with_capacity(MAX_WALK_BLOCKS);
+            for (v, r, s) in cross_cands {
+                let idx = v.0 as usize;
+                if coalesced_shadow[idx] || val_blk[idx] == usize::MAX || def_k[idx] == 0 {
+                    continue;
+                }
+                let b0 = val_blk[idx];
+                // 1. No interference with any shadowed `Get(r)` or previously coalesced value in slot `s`.
+                if shadow_gets[s as usize].iter().any(|&g| ranges_overlap(&ranges[idx], &ranges[zext_root[g]])) {
+                    continue;
+                }
+                if coalesced_spans[s as usize].iter().any(|sp| ranges_overlap(&ranges[idx], sp)) {
+                    continue;
+                }
+                // 2. No `Sync`/`Call` inside or at the end of `ranges[idx]` may overwrite `r` with anything other than `v`.
+                let clobbered_while_live = shadow_mod_pts[s as usize].iter().any(|&(mb, mk)| {
+                    if !ranges[idx].iter().any(|&(rb, lo, hi)| rb == mb && lo < mk && hi >= mk) {
+                        return false;
+                    }
+                    let (rs, _re) = self.scratch.sched_ranges[mb as usize];
+                    let mv = self.scratch.sched_insts[rs + (mk as usize - 1)];
+                    !matches!(self.f.inst(mv).op, IrOp::Sync { exit } if self.f.snap(exit).1.iter().any(|&(sr, sv)| sr == r && sv == v))
+                });
+                if clobbered_while_live {
+                    continue;
+                }
+                // 3. Forward CFG walk from right after `(b0, def_k[idx])` until every path commits or overwrites `r`.
+                walk_queue.clear();
+                walk_spans.clear();
+                walk_queue.push(b0);
+                let mut qi = 0usize;
+                let mut ok = true;
+                while qi < walk_queue.len() && ok {
+                    let u = walk_queue[qi];
+                    qi += 1;
+                    let (rs, re) = self.scratch.sched_ranges[u];
+                    let b_insts = &self.scratch.sched_insts[rs..re];
+                    let start_k_idx = if u == b0 { def_k[idx] as usize } else { 0 };
+                    let span_lo = if u == b0 { def_k[idx] } else { 0 };
+                    let mut stopped_k = blk_len[u];
+                    let mut path_done = false;
+                    for (k, &iv) in b_insts.iter().enumerate().skip(start_k_idx) {
+                        let inst_k = (k + 1) as u32;
+                        if !self.scratch.needed[iv.0 as usize] || self.scratch.cold_only[iv.0 as usize] {
+                            continue;
+                        }
+                        let op = &self.f.inst(iv).op;
+                        match *op {
+                            IrOp::Get(gr) if gr == r => {
+                                ok = false;
+                                break;
+                            }
+                            IrOp::Sync { exit } => {
+                                let map = self.f.snap(exit).1;
+                                if map.iter().any(|&(sr, _)| sr == r) {
+                                    stopped_k = inst_k;
+                                    path_done = true;
+                                    break;
+                                }
+                            }
+                            IrOp::Call { exit, .. } => {
+                                // `di_call_helper` flushes all shadowed regs to `state` before calling helper.
+                                if !self.f.snap(exit).1.iter().any(|&(sr, sv)| sr == r && sv == v) {
+                                    ok = false;
+                                    break;
+                                }
+                                stopped_k = inst_k;
+                                path_done = true;
+                                break;
+                            }
+                            _ => {
+                                if self.op_can_leave(op)
+                                    && let Some(es) = op.exit()
+                                    && !self.f.snap(es).1.iter().any(|&(sr, sv)| sr == r && sv == v)
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    walk_spans.push((u as u32, span_lo, stopped_k));
+                    if !ok || path_done {
+                        continue;
+                    }
+                    match &self.f.blocks[u].term {
+                        Term::Leave(_, snap) => {
+                            if !self.f.snap(*snap).1.iter().any(|&(sr, sv)| sr == r && sv == v) {
+                                ok = false;
+                            }
+                        }
+                        Term::Jump(e) => {
+                            let t = e.to.0 as usize;
+                            if t == b0 {
+                                ok = false;
+                            } else if !walk_queue.contains(&t) {
+                                if walk_queue.len() >= MAX_WALK_BLOCKS {
+                                    ok = false;
+                                } else {
+                                    walk_queue.push(t);
+                                }
+                            }
+                        }
+                        Term::Branch(_, t_edge, f_edge) => {
+                            for t in [t_edge.to.0 as usize, f_edge.to.0 as usize] {
+                                if t == b0 {
+                                    ok = false;
+                                    break;
+                                }
+                                if !walk_queue.contains(&t) {
+                                    if walk_queue.len() >= MAX_WALK_BLOCKS {
+                                        ok = false;
+                                        break;
+                                    }
+                                    walk_queue.push(t);
+                                }
+                            }
+                        }
+                        Term::Enter(_) => {
+                            ok = false;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                // 4. Verify no shadowed `Get(r)` or previously coalesced value in slot `s` overlaps ANY block span
+                // of the forward walk (protects diamond arms where `v` died before `r` was overwritten).
+                walk_spans.sort_unstable_by_key(|&(ub, _, _)| ub);
+                if shadow_gets[s as usize].iter().any(|&g| ranges_overlap(&walk_spans, &ranges[zext_root[g]])) {
+                    continue;
+                }
+                if coalesced_spans[s as usize].iter().any(|sp| ranges_overlap(&walk_spans, sp)) {
+                    continue;
+                }
+                self.scratch.locs[idx] = VLoc::VReg(s);
+                coalesced_shadow[idx] = true;
+                coalesced_spans[s as usize].push(ranges[idx].clone());
+                coalesced_spans[s as usize].push(walk_spans.clone());
             }
         }
 
@@ -3160,12 +3336,14 @@ impl<'a> Lowerer<'a> {
                     && end < i64::from(hi0)
                     && (end - i64::from(lo1)) <= (1i64 << dirty.shift)
                     && let Ok(d0) = u8::try_from(i64::from(lo1) - i64::from(lo0))
-                    && let Ok(d1) = u8::try_from(end - i64::from(lo0))
+                    && let Ok(d1_full) = u16::try_from(end - i64::from(lo0))
                 {
                     let bl = self.scratch.locs[b0.0 as usize];
                     let lo_sub = (lo0 as u32).wrapping_sub(sp.check_value as u32);
                     let limit = (piece_size - len0) as u32;
-                    if bl == VLoc::Pin0 {
+                    if bl == VLoc::Pin0
+                        && let Ok(d1) = u8::try_from(d1_full)
+                    {
                         let cold_idx = self.add_cold_exit(Why::Check, e0);
                         let stub = self.add_cold_stub(cold_idx);
                         self.push_op(enc(Op::FusedCheckAddr32Tables2P0, d0, d1, lo_sub));
@@ -3174,16 +3352,29 @@ impl<'a> Lowerer<'a> {
                         self.fixups.push(Fixup::Upper32(w2, Target::ColdStub(stub)));
                         return Some(i1 + 1);
                     }
-                    if d0 == 0
-                        && let VLoc::VReg(sb) = bl
-                    {
-                        let cold_idx = self.add_cold_exit(Why::Check, e0);
-                        let stub = self.add_cold_stub(cold_idx);
-                        self.push_op(enc(Op::FusedCheckAddr32Tables2V, sb, d1, lo_sub));
-                        let w2 = self.code.len();
-                        self.code.push(u64::from(limit));
-                        self.fixups.push(Fixup::Upper32(w2, Target::ColdStub(stub)));
-                        return Some(i1 + 1);
+                    if let VLoc::VReg(sb) = bl {
+                        if d0 == 0
+                            && let Ok(d1_u8) = u8::try_from(end - i64::from(lo0))
+                        {
+                            let cold_idx = self.add_cold_exit(Why::Check, e0);
+                            let stub = self.add_cold_stub(cold_idx);
+                            self.push_op(enc(Op::FusedCheckAddr32Tables2V, sb, d1_u8, lo_sub));
+                            let w2 = self.code.len();
+                            self.code.push(u64::from(limit));
+                            self.fixups.push(Fixup::Upper32(w2, Target::ColdStub(stub)));
+                            return Some(i1 + 1);
+                        }
+                        if self.i16_jumps_safe
+                            && let Ok(d1_u16) = u16::try_from(end - i64::from(lo0))
+                        {
+                            let cold_idx = self.add_cold_exit(Why::Check, e0);
+                            let stub = self.add_cold_stub(cold_idx);
+                            self.push_op(enc(Op::FusedCheckAddr32Tables2VOff, sb, d0, lo_sub));
+                            let w2 = self.code.len();
+                            self.code.push(u64::from(limit) | (u64::from(d1_u16) << 32));
+                            self.fixups.push(Fixup::Hi16(w2, Target::ColdStub(stub)));
+                            return Some(i1 + 1);
+                        }
                     }
                 }
                 if i16::try_from(lo0).is_ok()
@@ -6126,6 +6317,36 @@ impl<'a> Lowerer<'a> {
                 return;
             }
         }
+        // Fast 2-mark standalone Space 0 Tables check (no protect table, non-guarded 32-bit, span <= 1 << shift)!
+        if space_id == 0
+            && ask == Ask::Tables
+            && !sp.guarded
+            && sp.addr == Type::I32
+            && sp.protect.is_none()
+            && hi > lo
+            && let Some(dirty) = sp.dirty
+        {
+            let end = if i64::from(hi) - i64::from(lo) <= i64::from(align) {
+                i64::from(lo)
+            } else {
+                (i64::from(hi) - 1 - i64::from(dirty.beyond)).max(i64::from(lo))
+            };
+            if (end - i64::from(lo)) <= (1i64 << dirty.shift)
+                && let Ok(span) = u8::try_from(end - i64::from(lo))
+            {
+                match self.scratch.locs[base.0 as usize] {
+                    VLoc::Pin0 => {
+                        self.push_op(enc(Op::CheckTables2P0, 0, span, lo as u32));
+                        return;
+                    }
+                    VLoc::VReg(s) => {
+                        self.push_op(enc(Op::CheckTables2V, s, span, lo as u32));
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
         // Fast inline Space 0 Tables check (non-guarded, fits in i16 lo/hi and <= 1 protect page)!
         if space_id == 0
             && ask == Ask::Tables
@@ -6617,33 +6838,79 @@ impl<'a> Lowerer<'a> {
         let (s, _) = self.f.snap(snap);
         let layout = &self.setup.setup.layout;
         let can_link = !matches!(how, Leave::Stop(_)) && s.next.is_none();
+        let has_limit = layout.limit().is_some();
+        let call_back = match how {
+            Leave::Call(to) if has_limit && to != NO_NEXT => Some(to),
+            _ => None,
+        };
 
         if can_link
             && layout.patch
             && let Pc::Const(target_pc) = s.pc
         {
             // Direct patchable link!
-            // First: sync dirty guest registers (updates pin0/pin1 and writes dirty regs to state).
             let total_cycles = pending_tick + s.cycles;
-            // For the cold exit if unlinked, pending_tick hasn't been added yet if we fold it into LinkDirectTick.
-            // Wait: if unlinked, we jump to the exit stub! So add `pending_tick` BEFORE the link (or in LinkDirectTick),
-            // and keep `s.cycles` ONLY in the exit? NO: if linked, `s.cycles` MUST be added to `cyc`!
-            // If unlinked, `Exit::apply` adds `s.cycles`, so `s.cycles` must NOT be added twice!
-            // Solution:
-            //   1. `emit_sync(snap)` writes all dirty guest registers (and updates `pin0`/`pin1`).
-            //   2. If `pending_tick > 0`, add `pending_tick` BEFORE the link.
-            //   3. For the `LinkDirectTick`: if linked, it adds `s.cycles` and jumps to target;
-            //      wait — if UNLINKED, `LinkDirectTick` jumps to the exit stub AFTER adding `s.cycles`!
-            //      So for the exit stub's `ColdExit`, simply set `exit.cycles = 0` (since `LinkDirectTick` already added `s.cycles`!)
-            //      AND set `write_count = 0` (since `emit_sync` already flushed all registers!!).
-            let deferred =
-                self.emit_sync_deferred(snap, layout.limit().is_none(), false, layout.limit().is_none(), false);
+            let deferred = self.emit_sync_deferred(snap, true, false, true, false);
             let cold_idx = self.cold.len();
             self.exits.push(Exit { why: Why::Left(how), pc: Some(target_pc), next: Some(NO_NEXT), cycles: 0 });
             self.cold.push(CColdExit::default());
 
-            if layout.limit().is_some() {
-                self.push_op(enc(Op::LinkDirectLimit, 0, 0, 0));
+            if has_limit {
+                let emit_non_fused = |this: &mut Self, d: DeferredSync| match d {
+                    DeferredSync::Pin(1, slot) => {
+                        this.push_op(enc(Op::MovVToP1, 0, slot, 0));
+                    }
+                    DeferredSync::Put32Imm(off, imm) => {
+                        this.push_op(enc(Op::Put32Imm, 0, 0, off));
+                        this.code.push(u64::from(imm));
+                    }
+                    _ => {}
+                };
+                if let Some(back_pc) = call_back {
+                    match deferred {
+                        DeferredSync::Pin(0, slot) => {
+                            self.push_op(enc(Op::MovP0LinkCallDirectLimit, 0, slot, 0));
+                        }
+                        DeferredSync::Mov1(d0, s0) => {
+                            self.push_op(enc(Op::MovVToVLinkCallDirectLimit, d0, s0, 0));
+                        }
+                        DeferredSync::Const32(d0, imm) => {
+                            self.push_op(enc(Op::Const32ToVLinkCallDirectLimit, d0, 0, imm));
+                        }
+                        other => {
+                            emit_non_fused(self, other);
+                            self.push_op(enc(Op::LinkCallDirectLimit, 0, 0, 0));
+                        }
+                    }
+                    let patch_word = self.code.len();
+                    self.code.push(0); // target_code (initialized to exit_word)
+                    self.code.push(back_pc);
+                    let ret_word = self.code.len();
+                    self.code.push(0); // ret_code (initialized to 0; patched by Linker for back_pc)
+                    let exit_word = self.code.len();
+                    self.push_op(enc(Op::LeaveCold, 0, 0, 0));
+                    let cp = self.code.len();
+                    self.code.push(0);
+                    self.cold_patches.push((cp, cold_idx));
+                    self.jumps.push((target_pc, patch_word, exit_word));
+                    self.jumps.push((back_pc, ret_word, usize::MAX));
+                    return;
+                }
+                match deferred {
+                    DeferredSync::Pin(0, slot) => {
+                        self.push_op(enc(Op::MovP0LinkDirectLimit, 0, slot, 0));
+                    }
+                    DeferredSync::Mov1(d0, s0) => {
+                        self.push_op(enc(Op::MovVToVLinkDirectLimit, d0, s0, 0));
+                    }
+                    DeferredSync::Const32(d0, imm) => {
+                        self.push_op(enc(Op::Const32ToVLinkDirectLimit, d0, 0, imm));
+                    }
+                    other => {
+                        emit_non_fused(self, other);
+                        self.push_op(enc(Op::LinkDirectLimit, 0, 0, 0));
+                    }
+                }
             } else {
                 let tick = if layout.counts { total_cycles } else { 0 };
                 match deferred {
@@ -6686,7 +6953,6 @@ impl<'a> Lowerer<'a> {
 
         if can_link && layout.links.is_some() {
             // Table lookup link (direct or hashed)!
-            // Sync dirty guest regs, materialize target pc, run LinkTable.
             if pending_tick > 0 && layout.counts {
                 self.push_op(enc(Op::Tick, 0, 0, pending_tick));
             }
@@ -6704,11 +6970,12 @@ impl<'a> Lowerer<'a> {
                 self.push_op(enc(Op::MovVToV, SCRATCH_S3, pc_slot, 0));
                 pc_slot = SCRATCH_S3;
             }
-            let fast_direct = matches!(layout.links, Some(dragoon_runtime::Links::Direct(ref d)) if !d.twice)
-                && layout.limit().is_none();
-            let fast_hashed =
-                matches!(layout.links, Some(dragoon_runtime::Links::Hashed(_))) && layout.limit().is_none();
-            let deferred = self.emit_sync_deferred(snap, fast_direct, false, fast_direct, false);
+            let is_direct_tbl = matches!(layout.links, Some(dragoon_runtime::Links::Direct(ref d)) if !d.twice);
+            let fast_direct = is_direct_tbl && !has_limit;
+            let fast_direct_limit = is_direct_tbl && has_limit;
+            let fast_hashed = matches!(layout.links, Some(dragoon_runtime::Links::Hashed(_))) && !has_limit;
+            let defer_tbl = fast_direct || (fast_direct_limit && call_back.is_none());
+            let deferred = self.emit_sync_deferred(snap, defer_tbl, false, defer_tbl, false);
 
             // Cold exit if table lookup misses: registers are already synced, cycles still need `s.cycles`!
             let (pc_const, pc_loc_kind, pc_cslot) = match s.pc {
@@ -6719,7 +6986,53 @@ impl<'a> Lowerer<'a> {
             self.exits.push(Exit { why: Why::Left(how), pc: pc_const, next: Some(NO_NEXT), cycles: s.cycles });
             self.cold.push(CColdExit { pc_loc_kind, pc_slot: pc_cslot, ..Default::default() });
 
-            if fast_direct {
+            if fast_direct_limit {
+                if let Some(back_pc) = call_back {
+                    self.push_op(enc(Op::LinkCallDirectTblLimit, pc_slot, 0, 0));
+                    let cp = self.code.len();
+                    self.code.push(0);
+                    self.cold_patches.push((cp, cold_idx));
+                    self.code.push(back_pc);
+                    let ret_word = self.code.len();
+                    self.code.push(0);
+                    self.jumps.push((back_pc, ret_word, usize::MAX));
+                    return;
+                }
+                let is_ret = matches!(how, Leave::Return);
+                match deferred {
+                    DeferredSync::Pin(0, slot) => {
+                        let op = if is_ret { Op::MovP0LinkReturnDirectTblLimit } else { Op::MovP0LinkDirectTblLimit };
+                        self.push_op(enc(op, pc_slot, slot, 0));
+                    }
+                    DeferredSync::Mov1(d0, s0) => {
+                        let op =
+                            if is_ret { Op::MovVToVLinkReturnDirectTblLimit } else { Op::MovVToVLinkDirectTblLimit };
+                        self.push_op(enc_abcd(op, pc_slot, d0, s0, 0, 0));
+                    }
+                    DeferredSync::Const32(d0, imm) => {
+                        let op = if is_ret {
+                            Op::Const32ToVLinkReturnDirectTblLimit
+                        } else {
+                            Op::Const32ToVLinkDirectTblLimit
+                        };
+                        self.push_op(enc(op, pc_slot, d0, imm));
+                    }
+                    other => {
+                        match other {
+                            DeferredSync::Pin(1, slot) => {
+                                self.push_op(enc(Op::MovVToP1, 0, slot, 0));
+                            }
+                            DeferredSync::Put32Imm(off, imm) => {
+                                self.push_op(enc(Op::Put32Imm, 0, 0, off));
+                                self.code.push(u64::from(imm));
+                            }
+                            _ => {}
+                        }
+                        let op = if is_ret { Op::LinkReturnDirectTblLimit } else { Op::LinkDirectTblLimit };
+                        self.push_op(enc(op, pc_slot, 0, 0));
+                    }
+                }
+            } else if fast_direct {
                 let tick = if layout.counts { s.cycles } else { 0 };
                 match deferred {
                     DeferredSync::Pin(pidx, slot) => {

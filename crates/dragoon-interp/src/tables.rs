@@ -639,6 +639,118 @@ impl OwnedSetup {
     pub fn c_ptr(&self) -> usize {
         (&raw const *self.c_setup) as usize
     }
+
+    /// Computes coalesced shadow runs and pin flags for registers overlapping `ranges`
+    /// (`None` means all shadowed/pinned registers).
+    pub fn shadow_runs_for(
+        &self,
+        a: Option<&[(u32, u32)]>,
+        b: Option<&[(u32, u32)]>,
+    ) -> (Box<[CShadowRun]>, [bool; 2]) {
+        let all = a.is_none() || b.is_none();
+        let pin = self.tuning.pinned;
+        if all {
+            return (self._shadow_runs.clone(), [pin[0].is_some(), pin[1].is_some()]);
+        }
+        let ra = a.unwrap();
+        let rb = b.unwrap();
+        let overlaps = |offset: u32, ty: Type| -> bool {
+            let bytes = match ty {
+                Type::I1 => 1u32,
+                Type::I32 => 4u32,
+                Type::I64 => 8u32,
+                Type::V128 => 16u32,
+            };
+            let end = offset.saturating_add(bytes);
+            ra.iter().chain(rb.iter()).any(|&(off, size)| size > 0 && off < end && offset < off.saturating_add(size))
+        };
+
+        let mut selected: Vec<(u32, u16, u8)> = Vec::new();
+        for (idx, reg) in self.setup.guest.regs.iter().enumerate() {
+            let Some(slot) = self.reg_shadow[idx] else { continue };
+            if !overlaps(reg.offset, reg.ty) {
+                continue;
+            }
+            let ty = match reg.ty {
+                Type::I1 => 0u8,
+                Type::I32 => 1u8,
+                Type::I64 => 2u8,
+                Type::V128 => continue,
+            };
+            selected.push((reg.offset, u16::from(slot), ty));
+        }
+        selected.sort_unstable_by_key(|&(off, slot, _)| (off, slot));
+
+        let mut runs: Vec<CShadowRun> = Vec::new();
+        for (off, slot, ty) in selected {
+            let step = match ty {
+                0 => 1u32,
+                1 => 4u32,
+                _ => 8u32,
+            };
+            if let Some(last) = runs.last_mut()
+                && last.ty == ty
+                && last.vreg_start + last.count == slot
+                && last.state_off + u32::from(last.count) * step == off
+            {
+                last.count += 1;
+            } else {
+                runs.push(CShadowRun { state_off: off, vreg_start: slot, count: 1, ty, _pad: [0; 3] });
+            }
+        }
+
+        let mut pin_flags = [false; 2];
+        for i in 0..2 {
+            if let Some(r) = pin[i] {
+                let d = &self.setup.guest.regs[r.0 as usize];
+                pin_flags[i] = overlaps(d.offset, d.ty);
+            }
+        }
+        (runs.into_boxed_slice(), pin_flags)
+    }
+}
+
+/// Mirror of `DragoonHookCall` in `c/ops.h`.
+#[repr(C)]
+#[derive(Debug)]
+pub struct CHookCall {
+    pub fn_ptr: *const c_void,
+    pub user: *mut c_void,
+    pub pc: u64,
+    pub store_runs: *const CShadowRun,
+    pub load_runs: *const CShadowRun,
+    pub orig_exit: *const c_void,
+    pub ret_exit: *const c_void,
+    pub poll_exit: *const c_void,
+    pub store_run_count: u32,
+    pub load_run_count: u32,
+    pub flush_pin0: u8,
+    pub flush_pin1: u8,
+    pub reload_pin0: u8,
+    pub reload_pin1: u8,
+}
+
+/// Owned tables for a single-handler replacement-hook region kept alive in `Region::tables`.
+#[derive(Debug)]
+pub struct HookRegionTables {
+    pub _setup: Arc<OwnedSetup>,
+    pub _exits: Box<[Exit; 3]>,
+    pub _store_runs: Box<[CShadowRun]>,
+    pub _load_runs: Box<[CShadowRun]>,
+    pub hook: Box<CHookCall>,
+}
+
+unsafe impl Send for HookRegionTables {}
+unsafe impl Sync for HookRegionTables {}
+
+impl HookRegionTables {
+    pub fn size_bytes(&self) -> usize {
+        size_of_val(self)
+            + size_of_val(&*self._exits)
+            + size_of_val(&*self._store_runs)
+            + size_of_val(&*self._load_runs)
+            + size_of_val(&*self.hook)
+    }
 }
 
 /// Owned cold exit tables kept alive in `Region::tables`.

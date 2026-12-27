@@ -743,13 +743,59 @@ typedef enum DragoonInterpOp {
     DI_OP_ST32BE_CHK_CLEAN,
     DI_OP_ST64BE_CHK_CLEAN,
 
+    /* ---- Limit-mode direct links, return-address stack calls/returns, and fused syncs ---- */
+    DI_OP_MOV_P0_LINK_DIRECT_LIMIT,
+    DI_OP_MOV_V_TO_V_LINK_DIRECT_LIMIT,
+    DI_OP_CONST32_TO_V_LINK_DIRECT_LIMIT,
+    DI_OP_LINK_CALL_DIRECT_LIMIT,
+    DI_OP_MOV_P0_LINK_CALL_DIRECT_LIMIT,
+    DI_OP_MOV_V_TO_V_LINK_CALL_DIRECT_LIMIT,
+    DI_OP_CONST32_TO_V_LINK_CALL_DIRECT_LIMIT,
+    DI_OP_LINK_DIRECT_TBL_LIMIT,
+    DI_OP_MOV_P0_LINK_DIRECT_TBL_LIMIT,
+    DI_OP_MOV_V_TO_V_LINK_DIRECT_TBL_LIMIT,
+    DI_OP_CONST32_TO_V_LINK_DIRECT_TBL_LIMIT,
+    DI_OP_LINK_CALL_DIRECT_TBL_LIMIT,
+    DI_OP_LINK_RETURN_DIRECT_TBL_LIMIT,
+    DI_OP_MOV_P0_LINK_RETURN_DIRECT_TBL_LIMIT,
+    DI_OP_MOV_V_TO_V_LINK_RETURN_DIRECT_TBL_LIMIT,
+    DI_OP_CONST32_TO_V_LINK_RETURN_DIRECT_TBL_LIMIT,
+    DI_OP_HOOK_CALL_RETURN_LIMIT,
+    DI_OP_FUSED_CHECK_ADDR32_TABLES2_V_OFF,
+    DI_OP_CHECK_TABLES2_V,
+    DI_OP_CHECK_TABLES2_P0,
+
     DI_OP_BASE_COUNT
 } DragoonInterpOp;
+
+typedef uint64_t (*di_replacement_fn_t)(void *user, uint8_t *state, uint64_t pc);
+
+/* Descriptor for a single-handler replacement hook (`DI_OP_HOOK_CALL_RETURN_LIMIT`). */
+typedef struct DragoonHookCall {
+    di_replacement_fn_t fn;
+    void *user;
+    uint64_t pc;
+    const DragoonShadowRun *store_runs;
+    const DragoonShadowRun *load_runs;
+    const void *orig_exit;
+    const void *ret_exit;
+    const void *poll_exit;
+    uint32_t store_run_count;
+    uint32_t load_run_count;
+    uint8_t flush_pin0;
+    uint8_t flush_pin1;
+    uint8_t reload_pin0;
+    uint8_t reload_pin1;
+} DragoonHookCall;
 
 /* Cold helper entrypoints implemented in cold.c (called from interp.c). */
 DRAGOON_INTERP_COLD uint64_t di_cold_exit(
     uint8_t *state, int64_t cyc, uint64_t *vregs, uint64_t acc_i, double acc_f,
     uint64_t pin0, uint64_t pin1, const DragoonColdExit *cold);
+
+DRAGOON_INTERP_COLD uint64_t di_hook_cold_exit(
+    const DragoonInterpSetup *setup, uint8_t *state, uint64_t *vregs, uint64_t pin0, uint64_t pin1,
+    uint64_t target_pc, int write_pc, const void *runtime_exit);
 
 DRAGOON_INTERP_COLD void di_sync_cold(
     uint8_t *state, uint64_t *vregs, uint64_t acc_i, double acc_f,
@@ -805,9 +851,8 @@ DRAGOON_INTERP_COLD void di_vec_lookup(uint8_t *dst, const uint8_t *s1, const ui
 #endif
 
 /* Contiguous bulk sync between caller `state` and shadowed guest registers in `frame.vregs[0..shadow_reg_count]`. */
-static inline void di_shadow_load(const DragoonInterpSetup *setup, const uint8_t *state, uint64_t *vregs) {
-    const DragoonShadowRun *runs = setup->shadow_runs;
-    uint32_t n = setup->shadow_run_count;
+static inline void di_shadow_load_runs(
+    const DragoonShadowRun *runs, uint32_t n, const uint8_t *state, uint64_t *vregs) {
     for (uint32_t i = 0; i < n; i++) {
         const uint8_t *src = state + runs[i].state_off;
         uint64_t *dst = vregs + runs[i].vreg_start;
@@ -837,9 +882,8 @@ static inline void di_shadow_load(const DragoonInterpSetup *setup, const uint8_t
     }
 }
 
-static inline void di_shadow_store(const DragoonInterpSetup *setup, uint8_t *state, const uint64_t *vregs) {
-    const DragoonShadowRun *runs = setup->shadow_runs;
-    uint32_t n = setup->shadow_run_count;
+static inline void di_shadow_store_runs(
+    const DragoonShadowRun *runs, uint32_t n, uint8_t *state, const uint64_t *vregs) {
     for (uint32_t i = 0; i < n; i++) {
         uint8_t *dst = state + runs[i].state_off;
         const uint64_t *src = vregs + runs[i].vreg_start;
@@ -869,6 +913,14 @@ static inline void di_shadow_store(const DragoonInterpSetup *setup, uint8_t *sta
             for (uint32_t j = 0; j < cnt; j++) dst[j] = (uint8_t)(src[j] & 1u);
         }
     }
+}
+
+static inline void di_shadow_load(const DragoonInterpSetup *setup, const uint8_t *state, uint64_t *vregs) {
+    di_shadow_load_runs(setup->shadow_runs, setup->shadow_run_count, state, vregs);
+}
+
+static inline void di_shadow_store(const DragoonInterpSetup *setup, uint8_t *state, const uint64_t *vregs) {
+    di_shadow_store_runs(setup->shadow_runs, setup->shadow_run_count, state, vregs);
 }
 
 #endif /* DRAGOON_INTERP_OPS_H */
