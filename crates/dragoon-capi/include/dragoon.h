@@ -219,12 +219,40 @@ dragoon_engine *dragoon_ppc_new(const dragoon_options *options, const dragoon_pp
 dragoon_engine *dragoon_ppc_memory_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
                                        const dragoon_compute estimates[2], const dragoon_ppc_memory *memory);
 
+/* An additional contiguous host-memory window for Space 0 in the threaded interpreter (e.g. scratchpad / locked cache).
+ * Accesses in `[base, base + len)` read/write `memory + host_offset + (addr - base)` inline without slow callbacks. */
+typedef struct dragoon_fast_window {
+    uint32_t base;
+    uint32_t len;
+    int32_t host_offset;
+} dragoon_fast_window;
+
+/* A direct-chained handler registered by an emulator: executes `first_op` and direct-tailcalls `second_op`
+ * (or a 2-op chain when `third_op != UINT16_MAX`). `handler` must be a `DRAGOON_INTERP_HANDLER` function pointer. */
+typedef struct dragoon_interp_chain {
+    uint16_t first_op;
+    uint16_t second_op;
+    uint16_t third_op;
+    uint16_t _pad;
+    const void *handler;
+} dragoon_interp_chain;
+
+/* Extra options for the threaded interpreter (all fields optional; NULL pointers / zero counts disable each feature). */
+typedef struct dragoon_interp_options {
+    const dragoon_fast_window *fast_window;
+    const dragoon_interp_chain *chains;
+    size_t chain_count;
+} dragoon_interp_options;
+
 /* Like dragoon_ppc_new and dragoon_ppc_memory_new, using the threaded C interpreter backend. Emits bytecode into
  * non-executable data memory (never allocates executable memory) and pins r1 and r3 in host CPU registers. */
 dragoon_engine *dragoon_ppc_interp_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
                                        const dragoon_compute estimates[2]);
 dragoon_engine *dragoon_ppc_interp_memory_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
                                               const dragoon_compute estimates[2], const dragoon_ppc_memory *memory);
+dragoon_engine *dragoon_ppc_interp_memory_new_ex(const dragoon_options *options, const dragoon_ppc_registers *registers,
+                                                 const dragoon_compute estimates[2], const dragoon_ppc_memory *memory,
+                                                 const dragoon_interp_options *interp);
 
 /* A field of the condition register as four bits, from less (8) to summary overflow (1), and the other way round. */
 uint32_t dragoon_ppc_field(uint64_t field);

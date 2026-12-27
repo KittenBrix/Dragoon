@@ -132,6 +132,38 @@ pub struct CapiPipe {
     pub end: i32,
 }
 
+/// `dragoon_fast_window`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs, reason = "the header has them")]
+pub struct CapiFastWindow {
+    pub base: u32,
+    pub len: u32,
+    pub host_offset: i32,
+}
+
+/// `dragoon_interp_chain`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs, reason = "the header has them")]
+pub struct CapiInterpChain {
+    pub first_op: u16,
+    pub second_op: u16,
+    pub third_op: u16,
+    pub _pad: u16,
+    pub handler: *const c_void,
+}
+
+/// `dragoon_interp_options`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs, reason = "the header has them")]
+pub struct InterpOptions {
+    pub fast_window: *const CapiFastWindow,
+    pub chains: *const CapiInterpChain,
+    pub chain_count: usize,
+}
+
 /// Per-engine slow-path context for checked memory spaces.
 struct Slow {
     user: *mut c_void,
@@ -294,6 +326,7 @@ fn x64_slow(
 }
 
 /// Like [`x64_slow`], using the threaded C interpreter backend (zero executable memory).
+#[allow(clippy::too_many_arguments)]
 fn interp_slow(
     decoder: Box<dyn Decoder>,
     options: &Options,
@@ -301,6 +334,8 @@ fn interp_slow(
     helpers: Vec<Compute>,
     slow: Option<SlowHandlers>,
     pinned: [Option<dragoon_ir::guest::Reg>; 2],
+    fast_window: Option<dragoon_interp::FastWindow>,
+    chains: Vec<dragoon_interp::CustomChain>,
 ) -> *mut Engine {
     let at = options.layout;
     let layout = Layout {
@@ -325,10 +360,11 @@ fn interp_slow(
             user: options.user as usize,
             store: s.fast_store,
             pipe: s.pipe.map(|p| dragoon_interp::Pipe { mask: p.mask, value: p.value, cur: p.cur, end: p.end }),
+            fast_window,
             low: s.low,
             leave_on_fault: s.leave_on_fault,
         })
-        .unwrap_or_default();
+        .unwrap_or(dragoon_interp::Quick { fast_window, ..Default::default() });
     let config = Config {
         layout: layout.clone(),
         handlers,
@@ -340,7 +376,13 @@ fn interp_slow(
         threads: options.threads as usize,
         begin: options.begin,
         backend: Box::new(move |setup| {
-            Box::new(dragoon_interp::Compiler::with(setup, dragoon_interp::Tuning { pinned }, quick, vec![]))
+            Box::new(dragoon_interp::Compiler::with_chains(
+                setup,
+                dragoon_interp::Tuning { pinned },
+                quick,
+                vec![],
+                chains.clone(),
+            ))
         }),
     };
     let engine = Box::into_raw(Box::new(Engine::new(decoder, config)));

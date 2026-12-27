@@ -31,6 +31,30 @@ extern "C" {
 #define DRAGOON_INTERP_UNLIKELY(x) (x)
 #endif
 
+#if defined(__APPLE__)
+#define DRAGOON_INTERP_SECTION __attribute__((section("__TEXT,__dragoon_interp"), aligned(8)))
+#elif defined(_WIN32)
+#define DRAGOON_INTERP_SECTION __attribute__((section(".di$a"), aligned(8)))
+#else
+#define DRAGOON_INTERP_SECTION __attribute__((section("dragoon_interp"), aligned(8)))
+#endif
+
+/* Convenience macro for defining emulator custom superinstruction handlers in the same
+ * contiguous 8-byte-aligned code section as built-in handlers. */
+#define DRAGOON_INTERP_HANDLER(name)                                                                                   \
+    DRAGOON_INTERP_CC DRAGOON_INTERP_SECTION uint64_t name(DRAGOON_INTERP_PARAMS)
+
+/* Forward-declare a built-in handler exported by Dragoon for direct tail-call chaining. */
+#define DRAGOON_INTERP_DECL_HANDLER(name) extern DRAGOON_INTERP_CC uint64_t di_h_##name(DRAGOON_INTERP_PARAMS)
+
+/* Direct tail-call chain to a known next handler without an indirect jump or dispatch lookup. */
+#define DRAGOON_INTERP_CHAIN_TO(target_fn)                                                                             \
+    do {                                                                                                               \
+        const uint64_t *_di_npc = pc;                                                                                  \
+        uint64_t _di_ni = *_di_npc++;                                                                                  \
+        DRAGOON_INTERP_MUSTTAIL return (target_fn)(DRAGOON_INTERP_ARGS(_di_npc, _di_ni));                              \
+    } while (0)
+
 /* Maximum opcodes in a dispatch table (built-in + emulator custom superinstructions). */
 #define DRAGOON_INTERP_MAX_OPS 1024u
 
@@ -62,16 +86,51 @@ typedef uint64_t (*dragoon_interp_handler_t)(
 #define DRAGOON_INTERP_ARGS(next_pc, next_insn)                                                                        \
     (next_pc), state, ram, cyc, vregs, table, acc_i, acc_f, pin0, pin1, (next_insn)
 
+/* One-load computed dispatch: the low 16 bits of each instruction word store
+ * `(handler_addr - handler_base) >> 3`, eliminating the dependent dispatch-table load. */
+#define DRAGOON_INTERP_NEXT_HANDLER(insn_word)                                                                         \
+    ((dragoon_interp_handler_t)((const uint8_t *)table + ((uintptr_t)(uint16_t)(insn_word) << 3)))
+
 /* Tail-call dispatch to the instruction at `next_pc`. */
 #define DRAGOON_INTERP_DISPATCH(next_pc)                                                                               \
     do {                                                                                                               \
         const uint64_t *_di_npc = (next_pc);                                                                           \
         uint64_t _di_ni = *_di_npc++;                                                                                  \
-        dragoon_interp_handler_t _di_nh = ((const dragoon_interp_handler_t *)table)[(uint16_t)_di_ni];                 \
+        dragoon_interp_handler_t _di_nh = DRAGOON_INTERP_NEXT_HANDLER(_di_ni);                                         \
         DRAGOON_INTERP_MUSTTAIL return _di_nh(DRAGOON_INTERP_ARGS(_di_npc, _di_ni));                                   \
     } while (0)
 
 #define DRAGOON_INTERP_NEXT() DRAGOON_INTERP_DISPATCH(pc)
+
+/* Split conditional dispatch: keeps separate indirect jump sites for taken vs fallthrough
+ * so the CPU's indirect branch predictor tracks each path independently instead of merging via cmov. */
+#if defined(__clang__) || defined(__GNUC__)
+#define DRAGOON_INTERP_DISPATCH_TAG(next_pc, tag)                                                                      \
+    do {                                                                                                               \
+        const uint64_t *_di_npc = (next_pc);                                                                           \
+        uint64_t _di_ni = *_di_npc++;                                                                                  \
+        dragoon_interp_handler_t _di_nh = DRAGOON_INTERP_NEXT_HANDLER(_di_ni);                                         \
+        __asm__ volatile(tag : "+r"(_di_nh));                                                                          \
+        DRAGOON_INTERP_MUSTTAIL return _di_nh(DRAGOON_INTERP_ARGS(_di_npc, _di_ni));                                   \
+    } while (0)
+#define DRAGOON_INTERP_BRANCH(cond, delta)                                                                             \
+    do {                                                                                                               \
+        if (cond) {                                                                                                    \
+            DRAGOON_INTERP_DISPATCH_TAG(pc + (delta), "/*di_t*/");                                                     \
+        } else {                                                                                                       \
+            DRAGOON_INTERP_DISPATCH_TAG(pc, "/*di_f*/");                                                               \
+        }                                                                                                              \
+    } while (0)
+#else
+#define DRAGOON_INTERP_BRANCH(cond, delta)                                                                             \
+    do {                                                                                                               \
+        if (cond) {                                                                                                    \
+            DRAGOON_INTERP_DISPATCH(pc + (delta));                                                                     \
+        } else {                                                                                                       \
+            DRAGOON_INTERP_NEXT();                                                                                     \
+        }                                                                                                              \
+    } while (0)
+#endif
 
 /* Instruction word decoding helpers (64-bit word: [15:0]=op, [23:16]=a, [31:24]=b, [63:32]=imm). */
 static inline uint16_t di_op(uint64_t insn) { return (uint16_t)insn; }
@@ -180,6 +239,15 @@ typedef struct DragoonInterpSpace {
     uint64_t ram_bias; /* subtracted from base_ptr for space 0 */
 } DragoonInterpSpace;
 
+/* Contiguous run of shadowed scalar guest registers stored directly in frame.vregs[vreg_start..]. */
+typedef struct DragoonShadowRun {
+    uint32_t state_off;
+    uint16_t vreg_start;
+    uint16_t count;
+    uint8_t ty; /* 0=I1, 1=I32, 2=I64 */
+    uint8_t _pad[3];
+} DragoonShadowRun;
+
 /* Per-compiler setup shared by all regions compiled by it (accessed via pc[-1] on entry). */
 typedef struct DragoonInterpSetup {
     int32_t off_cycles;
@@ -233,9 +301,19 @@ typedef struct DragoonInterpSetup {
     uint64_t pipe_value;
     int32_t pipe_cur_off;
     int32_t pipe_end_off;
+    uint8_t has_fast_window;
+    uint8_t _pad2[3];
+    uint32_t fw_base;
+    uint32_t fw_len;
+    int32_t fw_host_offset;
     const DragoonInterpSpace *spaces;
     uint32_t space_count;
+    const void *handler_base;
     const dragoon_interp_handler_t *table;
+    const uint64_t *link_epoch_ptr;
+    const DragoonShadowRun *shadow_runs;
+    uint32_t shadow_run_count;
+    uint32_t shadow_reg_count;
 } DragoonInterpSetup;
 
 /* Stack-allocated execution frame; `vregs` passed to handlers points to `frame.vregs[0]`.
@@ -245,6 +323,9 @@ typedef struct DragoonInterpFrame {
     void *out_exit;
     const uint64_t *link_tbl;
     uint64_t link_start;
+    const uint64_t *link_epoch_ptr;
+    void *link_cache;
+    uint64_t link_meta; /* [7:0]=link_shift, [63:32]=link_count */
     uint64_t s0_offset_mask;
     uint64_t s0_check_mask;
     uint64_t s0_check_value;

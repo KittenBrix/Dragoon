@@ -352,6 +352,9 @@ pub trait Backend {
         true
     }
 
+    /// Optional invalidation epoch bumped whenever existing region entries are removed or replaced.
+    fn set_link_epoch(&mut self, _epoch: std::sync::Arc<std::sync::atomic::AtomicU64>) {}
+
     /// The way into regions in `memory`. Call this once for each memory, before compiling into it.
     fn entry(&mut self, memory: &mut Memory) -> Entry;
 

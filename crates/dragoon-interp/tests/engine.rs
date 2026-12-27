@@ -3,11 +3,11 @@
 #![allow(unsafe_code)]
 
 use dragoon_engine::{Config, Context, Decoder, Engine, Event, Hook, ORIGINAL};
-use dragoon_interp::{Compiler, CustomOp, Quick, Tuning, encode_custom};
+use dragoon_interp::{BaseOp, Compiler, CustomChain, CustomOp, FastWindow, Quick, Tuning, base_handler, encode_custom};
 use dragoon_ir::guest::*;
 use dragoon_ir::ir::*;
 use dragoon_ir::{Around, Builder, Function, Guest, Shape};
-use dragoon_runtime::{Backend, Direct, Exit, Handlers, Layout, Links, Loaded, Memory, NO_NEXT, Setup};
+use dragoon_runtime::{Backend, Direct, Exit, Handlers, Layout, Links, Loaded, Memory, NO_NEXT, Setup, Why};
 use std::ffi::c_void;
 use std::mem::offset_of;
 use std::sync::Arc;
@@ -245,6 +245,875 @@ fn custom_superinstruction_hook() {
     let mut s = S { r: [100, 0, 0, 0], cycles: 0, deadline: 100, pc: 0, next: NO_NEXT };
     unsafe { entry.run(&region, (&raw mut s).cast(), &layout) };
     assert_eq!(s.r[1], 107);
+}
+
+/// Verifies 2-op and 3-op `CustomChain` registration and precedence (3-op beats 2-op).
+#[test]
+fn custom_chain_2op_and_3op() {
+    #[repr(C)]
+    struct S {
+        r: [u32; 6],
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+    }
+    let guest = Guest {
+        regs: (0..6)
+            .map(|i| RegDesc { name: format!("r{i}"), ty: Type::I32, offset: (offset_of!(S, r) + i * 4) as u32 })
+            .collect(),
+        ..Default::default()
+    };
+    let layout = Layout {
+        cycles: offset_of!(S, cycles) as i32,
+        deadline: offset_of!(S, deadline) as i32,
+        pc: offset_of!(S, pc) as i32,
+        next: offset_of!(S, next) as i32,
+        bases: vec![],
+        stop: None,
+        links: None,
+        patch: false,
+        counts: true,
+        calls: None,
+    };
+    unsafe extern "C" fn load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
+        unreachable!()
+    }
+    unsafe extern "C" fn store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
+        unreachable!()
+    }
+
+    let add = BaseOp::Add32ViV as u16;
+    // Register distinct same-encoding handlers in `DRAGOON_INTERP_SECTION` so we can directly observe
+    // that 2-op and 3-op chaining rewrote the first opcode in each sequence.
+    let chains = vec![
+        CustomChain { first_op: add, second_op: add, third_op: u16::MAX, handler: base_handler(BaseOp::Sub32ViV) },
+        CustomChain { first_op: add, second_op: add, third_op: add, handler: base_handler(BaseOp::Xor32ViV) },
+    ];
+    let setup =
+        Setup { guest: guest.clone(), layout: layout.clone(), handlers: Handlers { load, store, helpers: vec![] } };
+    let mut compiler = Compiler::with_chains(setup, Tuning::default(), Quick::default(), vec![], chains);
+    let mut mem = Memory::new_data(1 << 20);
+    let entry = compiler.entry(&mut mem);
+
+    // 2-op sequence of independent `Add32ViV`: first op becomes `Sub32ViV`.
+    let mut b2 = Builder::new(&guest, 0);
+    let a0 = b2.read(Reg(0));
+    let a2 = b2.read(Reg(2));
+    let o1 = b2.bin_imm(Bin::Add, a0, 3);
+    let o3 = b2.bin_imm(Bin::Add, a2, 4);
+    b2.write(Reg(1), o1);
+    b2.write(Reg(3), o3);
+    b2.leave(Leave::Jump);
+    let reg2 = compiler.compile(&b2.finish(), &mut mem);
+    let mut s2 = S { r: [100, 0, 200, 0, 0, 0], cycles: 0, deadline: 100, pc: 0, next: NO_NEXT };
+    unsafe { entry.run(&reg2, (&raw mut s2).cast(), &layout) };
+    assert_eq!((s2.r[1], s2.r[3]), (97, 204), "2-op chain should rewrite first Add32ViV to Sub32ViV");
+
+    // 3-op sequence of independent `Add32ViV`: 3-op chain beats 2-op and rewrites first op to `Xor32ViV`.
+    let mut b3 = Builder::new(&guest, 0);
+    let a0 = b3.read(Reg(0));
+    let a2 = b3.read(Reg(2));
+    let a4 = b3.read(Reg(4));
+    let o1 = b3.bin_imm(Bin::Add, a0, 3);
+    let o3 = b3.bin_imm(Bin::Add, a2, 4);
+    let o5 = b3.bin_imm(Bin::Add, a4, 5);
+    b3.write(Reg(1), o1);
+    b3.write(Reg(3), o3);
+    b3.write(Reg(5), o5);
+    b3.leave(Leave::Jump);
+    let reg3 = compiler.compile(&b3.finish(), &mut mem);
+    let mut s3 = S { r: [100, 0, 200, 0, 300, 0], cycles: 0, deadline: 100, pc: 0, next: NO_NEXT };
+    unsafe { entry.run(&reg3, (&raw mut s3).cast(), &layout) };
+    assert_eq!(
+        (s3.r[1], s3.r[3], s3.r[5]),
+        (100 ^ 3, 204, 305),
+        "3-op chain should take precedence over 2-op chain and rewrite first Add32ViV to Xor32ViV"
+    );
+}
+
+/// Verifies intra-block adjacency scheduling never moves a single-use guest load past a guest store.
+#[test]
+fn schedule_preserves_load_before_store() {
+    #[repr(C)]
+    struct S {
+        r: [u32; 4],
+        ram: *mut u8,
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+    }
+    let guest = Guest {
+        regs: (0..4)
+            .map(|i| RegDesc { name: format!("r{i}"), ty: Type::I32, offset: (offset_of!(S, r) + i * 4) as u32 })
+            .collect(),
+        spaces: vec![Space {
+            name: "ram".into(),
+            addr: Type::I32,
+            check_mask: 0,
+            check_value: 0,
+            offset_mask: u32::MAX.into(),
+            storage: Storage::Bytes,
+            unaligned: true,
+            margin: false,
+            guarded: false,
+            protect: None,
+            dirty: None,
+        }],
+        ..Default::default()
+    };
+    let layout = Layout {
+        cycles: offset_of!(S, cycles) as i32,
+        deadline: offset_of!(S, deadline) as i32,
+        pc: offset_of!(S, pc) as i32,
+        next: offset_of!(S, next) as i32,
+        bases: vec![offset_of!(S, ram) as i32],
+        stop: None,
+        links: None,
+        patch: false,
+        counts: true,
+        calls: None,
+    };
+    unsafe extern "C" fn load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
+        unreachable!()
+    }
+    unsafe extern "C" fn store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
+        unreachable!()
+    }
+
+    let setup =
+        Setup { guest: guest.clone(), layout: layout.clone(), handlers: Handlers { load, store, helpers: vec![] } };
+    let mut compiler = Compiler::new(setup, Tuning::default());
+    let mut mem = Memory::new_data(1 << 20);
+    let entry = compiler.entry(&mut mem);
+
+    let acc4 = Access { space: SpaceId(0), bytes: 4, big: true, signed: false };
+    let mut b = Builder::new(&guest, 0);
+    let addr = b.read(Reg(0));
+    let new_val = b.read(Reg(1));
+    let old_val = b.load(acc4, Type::I32, addr, 0);
+    b.store(acc4, addr, 0, new_val);
+    let out = b.bin_imm(Bin::Add, old_val, 1);
+    b.write(Reg(2), out);
+    b.leave(Leave::Jump);
+    let region = compiler.compile(&b.finish(), &mut mem);
+
+    let mut ram = vec![0u8; 64];
+    ram[0..4].copy_from_slice(&0x0000_002au32.to_be_bytes());
+    let mut s = S { r: [0, 0x0000_0099, 0, 0], ram: ram.as_mut_ptr(), cycles: 0, deadline: 100, pc: 0, next: NO_NEXT };
+    unsafe { entry.run(&region, (&raw mut s).cast(), &layout) };
+    assert_eq!(s.r[2], 0x2b, "load must observe value prior to store");
+    assert_eq!(&ram[0..4], &0x0000_0099u32.to_be_bytes());
+}
+
+/// Verifies `Quick::fast_window` inline loads/stores with non-zero host offset and slow-path fallback past the end.
+#[test]
+fn fast_window_load_and_store() {
+    #[repr(C)]
+    struct S {
+        r: [u32; 4],
+        f: u64,
+        ram: *mut u8,
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+    }
+    let guest = Guest {
+        regs: vec![
+            RegDesc { name: "r0".into(), ty: Type::I32, offset: offset_of!(S, r) as u32 },
+            RegDesc { name: "r1".into(), ty: Type::I32, offset: (offset_of!(S, r) + 4) as u32 },
+            RegDesc { name: "r2".into(), ty: Type::I32, offset: (offset_of!(S, r) + 8) as u32 },
+            RegDesc { name: "r3".into(), ty: Type::I32, offset: (offset_of!(S, r) + 12) as u32 },
+            RegDesc { name: "f0".into(), ty: Type::I64, offset: offset_of!(S, f) as u32 },
+        ],
+        spaces: vec![Space {
+            name: "ram".into(),
+            addr: Type::I32,
+            check_mask: !0xffffu64,
+            check_value: 0x8000_0000,
+            offset_mask: 0xffff,
+            storage: Storage::Bytes,
+            unaligned: true,
+            margin: false,
+            guarded: false,
+            protect: None,
+            dirty: None,
+        }],
+        ..Default::default()
+    };
+    let layout = Layout {
+        cycles: offset_of!(S, cycles) as i32,
+        deadline: offset_of!(S, deadline) as i32,
+        pc: offset_of!(S, pc) as i32,
+        next: offset_of!(S, next) as i32,
+        bases: vec![offset_of!(S, ram) as i32],
+        stop: None,
+        links: None,
+        patch: false,
+        counts: true,
+        calls: None,
+    };
+    static SLOW_LOADS: AtomicU64 = AtomicU64::new(0);
+    static SLOW_STORES: AtomicU64 = AtomicU64::new(0);
+    unsafe extern "C" fn slow_load(_: *mut u8, _: *const Exit, addr: u64) -> Loaded {
+        SLOW_LOADS.fetch_add(1, Relaxed);
+        Loaded { value: addr & 0xffff_ffff, leave: 0 }
+    }
+    unsafe extern "C" fn slow_store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
+        SLOW_STORES.fetch_add(1, Relaxed);
+        0
+    }
+
+    // Backing buffer: [0..0x10000] = Space 0 RAM; [0x10000..0x14000] = FastWindow at guest 0xe000_0000.
+    let mut backing = vec![0u8; 0x14000];
+    let quick = Quick {
+        fast_window: Some(FastWindow { base: 0xe000_0000, len: 0x4000, host_offset: 0x10000 }),
+        ..Quick::default()
+    };
+    let setup = Setup {
+        guest: guest.clone(),
+        layout: layout.clone(),
+        handlers: Handlers { load: slow_load, store: slow_store, helpers: vec![] },
+    };
+    let mut compiler = Compiler::with(setup, Tuning::default(), quick, vec![]);
+    let mut mem = Memory::new_data(1 << 20);
+    let entry = compiler.entry(&mut mem);
+
+    let acc4 = Access { space: SpaceId(0), bytes: 4, big: true, signed: false };
+    let mut b = Builder::new(&guest, 0);
+    let addr = b.read(Reg(0));
+    let val = b.read(Reg(1));
+    b.store(acc4, addr, 0, val);
+    let got = b.load(acc4, Type::I32, addr, 0);
+    b.write(Reg(2), got);
+    b.leave(Leave::Jump);
+    let region = compiler.compile(&b.finish(), &mut mem);
+
+    // Access at the last valid 4-byte word of the fast window: handled inline with 0 slow callbacks.
+    SLOW_LOADS.store(0, Relaxed);
+    SLOW_STORES.store(0, Relaxed);
+    let mut s = S {
+        r: [0xe000_3ffc, 0xdead_beef, 0, 0],
+        f: 0,
+        ram: backing.as_mut_ptr(),
+        cycles: 0,
+        deadline: 100,
+        pc: 0,
+        next: NO_NEXT,
+    };
+    unsafe { entry.run(&region, (&raw mut s).cast(), &layout) };
+    assert_eq!(s.r[2], 0xdead_beef);
+    assert_eq!(&backing[0x13ffc..0x14000], &0xdead_beefu32.to_be_bytes());
+    assert_eq!((SLOW_LOADS.load(Relaxed), SLOW_STORES.load(Relaxed)), (0, 0));
+
+    // Access 1 byte past the fast window's end: must miss fast window and call slow handlers.
+    s.r[0] = 0xe000_3ffd;
+    unsafe { entry.run(&region, (&raw mut s).cast(), &layout) };
+    assert_eq!((SLOW_LOADS.load(Relaxed), SLOW_STORES.load(Relaxed)), (1, 1));
+}
+
+/// Verifies 1-compare range checks (`CheckAddr32FastV`/`P0`, `FusedCheckAddr32Ld32be`, `FusedCheckAddr32Ld8u`)
+/// on exact piece boundaries: ends at piece end (passes), 1 byte past piece end (fails), 1 byte before start (fails).
+#[test]
+fn range_check_piece_boundaries() {
+    #[repr(C)]
+    struct S {
+        r: [u32; 4],
+        ram: *mut u8,
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+    }
+    let guest = Guest {
+        regs: (0..4)
+            .map(|i| RegDesc { name: format!("r{i}"), ty: Type::I32, offset: (offset_of!(S, r) + i * 4) as u32 })
+            .collect(),
+        spaces: vec![Space {
+            name: "ram".into(),
+            addr: Type::I32,
+            check_mask: !0xffffu64,
+            check_value: 0x8000_0000,
+            offset_mask: 0xffff,
+            storage: Storage::Bytes,
+            unaligned: true,
+            margin: false,
+            guarded: false,
+            protect: None,
+            dirty: None,
+        }],
+        ..Default::default()
+    };
+    let layout = Layout {
+        cycles: offset_of!(S, cycles) as i32,
+        deadline: offset_of!(S, deadline) as i32,
+        pc: offset_of!(S, pc) as i32,
+        next: offset_of!(S, next) as i32,
+        bases: vec![offset_of!(S, ram) as i32],
+        stop: None,
+        links: None,
+        patch: false,
+        counts: true,
+        calls: None,
+    };
+    unsafe extern "C" fn load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
+        unreachable!()
+    }
+    unsafe extern "C" fn store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
+        unreachable!()
+    }
+
+    let mut ram = vec![0u8; 0x10000];
+    ram[0xfffc..0x10000].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    ram[0xffff] = 0xab;
+
+    let setup =
+        Setup { guest: guest.clone(), layout: layout.clone(), handlers: Handlers { load, store, helpers: vec![] } };
+    // Pin r0 as pin0 so we exercise both Pin0 (`CheckAddr32FastP0`) and VReg (`CheckAddr32FastV` + fused check+ld).
+    let mut compiler = Compiler::new(setup, Tuning { pinned: [Some(Reg(0)), None] });
+    let mut mem = Memory::new_data(1 << 20);
+    let entry = compiler.entry(&mut mem);
+
+    // 1. Standalone `CheckAddr32FastP0` (r0 pinned): 2 loads from r0 (0..8) separated from check by a pure op.
+    let acc4 = Access { space: SpaceId(0), bytes: 4, big: true, signed: false };
+    let mut b_p0 = Builder::new(&guest, 0);
+    let base_p0 = b_p0.read(Reg(0));
+    let v0 = b_p0.load(acc4, Type::I32, base_p0, 0);
+    let v1 = b_p0.load(acc4, Type::I32, base_p0, 4);
+    let sum = b_p0.bin(Bin::Add, v0, v1);
+    b_p0.write(Reg(2), sum);
+    b_p0.leave(Leave::Jump);
+    let mut f_p0 = b_p0.finish();
+    dragoon_ir::checks::merge(&guest, &mut f_p0, &|_| false);
+    let reg_p0 = compiler.compile(&f_p0, &mut mem);
+
+    // 2. Standalone `CheckAddr32FastV` (r1 unpinned): two 16-bit loads at [0..4) (doesn't fuse into CheckAddr32Ld32be/Ld8u).
+    let acc2 = Access { space: SpaceId(0), bytes: 2, big: true, signed: false };
+    let mut b_v = Builder::new(&guest, 0);
+    let base_v = b_v.read(Reg(1));
+    let h0 = b_v.load(acc2, Type::I32, base_v, 0);
+    let h1 = b_v.load(acc2, Type::I32, base_v, 2);
+    let hsum = b_v.bin(Bin::Add, h0, h1);
+    b_v.write(Reg(2), hsum);
+    b_v.leave(Leave::Jump);
+    let mut f_v = b_v.finish();
+    dragoon_ir::checks::merge(&guest, &mut f_v, &|_| false);
+    let reg_v = compiler.compile(&f_v, &mut mem);
+
+    // 3. Fused `Check(Address) + Load32be(Known::Address)` (`FusedCheckAddr32Ld32be`): two 32-bit loads at [0..8).
+    let mut b_ld32 = Builder::new(&guest, 0);
+    let base_ld = b_ld32.read(Reg(1));
+    let l0 = b_ld32.load(acc4, Type::I32, base_ld, 0);
+    let l1 = b_ld32.load(acc4, Type::I32, base_ld, 4);
+    let lsum = b_ld32.bin(Bin::Add, l0, l1);
+    b_ld32.write(Reg(2), lsum);
+    b_ld32.leave(Leave::Jump);
+    let mut f_ld32 = b_ld32.finish();
+    dragoon_ir::checks::merge(&guest, &mut f_ld32, &|_| false);
+    let reg_ld32 = compiler.compile(&f_ld32, &mut mem);
+
+    // 4. Fused `Check(Address) + Load8u(Known::Address)` (`FusedCheckAddr32Ld8u`): two 8-bit loads at [0..2).
+    let acc1 = Access { space: SpaceId(0), bytes: 1, big: false, signed: false };
+    let mut b_ld8 = Builder::new(&guest, 0);
+    let base_ld8 = b_ld8.read(Reg(1));
+    let c0 = b_ld8.load(acc1, Type::I32, base_ld8, 0);
+    let c1 = b_ld8.load(acc1, Type::I32, base_ld8, 1);
+    let csum = b_ld8.bin(Bin::Add, c0, c1);
+    b_ld8.write(Reg(2), csum);
+    b_ld8.leave(Leave::Jump);
+    let mut f_ld8 = b_ld8.finish();
+    dragoon_ir::checks::merge(&guest, &mut f_ld8, &|_| false);
+    let reg_ld8 = compiler.compile(&f_ld8, &mut mem);
+
+    ram[0xfff8..0xfffc].copy_from_slice(&0x0000_0010u32.to_be_bytes());
+    ram[0xfffc..0x10000].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    ram[0xfffe] = 0x56;
+    ram[0xffff] = 0x78;
+
+    let mut run = |reg: &dragoon_runtime::Region, r0: u32, r1: u32| -> (Why, u32) {
+        let mut s = S { r: [r0, r1, 0, 0], ram: ram.as_mut_ptr(), cycles: 0, deadline: 100, pc: 0, next: NO_NEXT };
+        let why = unsafe { entry.run(reg, (&raw mut s).cast(), &layout) };
+        (why, s.r[2])
+    };
+
+    // Exact start and exact end of piece must pass; 1 byte before start or 1 byte past end must fail with Why::Check.
+    assert_eq!(run(&reg_p0, 0x8000_0000, 0), (Why::Left(Leave::Jump), 0));
+    assert_eq!(run(&reg_p0, 0x8000_fff8, 0), (Why::Left(Leave::Jump), 0x1234_5688));
+    assert_eq!(run(&reg_p0, 0x8000_fff9, 0), (Why::Check, 0));
+    assert_eq!(run(&reg_p0, 0x7fff_ffff, 0), (Why::Check, 0));
+
+    assert_eq!(run(&reg_v, 0, 0x8000_0000), (Why::Left(Leave::Jump), 0));
+    assert_eq!(run(&reg_v, 0, 0x8000_fffc), (Why::Left(Leave::Jump), 0x1234 + 0x5678));
+    assert_eq!(run(&reg_v, 0, 0x8000_fffd), (Why::Check, 0));
+    assert_eq!(run(&reg_v, 0, 0x7fff_ffff), (Why::Check, 0));
+
+    assert_eq!(run(&reg_ld32, 0, 0x8000_fff8), (Why::Left(Leave::Jump), 0x1234_5688));
+    assert_eq!(run(&reg_ld32, 0, 0x8000_fff9), (Why::Check, 0));
+    assert_eq!(run(&reg_ld32, 0, 0x7fff_ffff), (Why::Check, 0));
+
+    assert_eq!(run(&reg_ld8, 0, 0x8000_fffe), (Why::Left(Leave::Jump), 0x56 + 0x78));
+    assert_eq!(run(&reg_ld8, 0, 0x8000_ffff), (Why::Check, 0));
+    assert_eq!(run(&reg_ld8, 0, 0x7fff_ffff), (Why::Check, 0));
+}
+
+/// Verifies 2-, 4-, and 8-byte stores across a 64-byte dirty block boundary with `beyond = 0` mark BOTH blocks
+/// (covering both `Known::Address` inline dirty stores and `Known::Nothing` checked stores).
+#[test]
+fn dirty_marks_cross_block_beyond_zero() {
+    #[repr(C)]
+    struct S {
+        r: [u32; 4],
+        v64: u64,
+        ram: *mut u8,
+        dirty: [u8; 0x10000 >> 6],
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+    }
+    let dirty_map = ByteMap { base: Base::State, offset: offset_of!(S, dirty) as i32, shift: 6, beyond: 0 };
+    let guest = Guest {
+        regs: vec![
+            RegDesc { name: "r0".into(), ty: Type::I32, offset: offset_of!(S, r) as u32 },
+            RegDesc { name: "r1".into(), ty: Type::I32, offset: (offset_of!(S, r) + 4) as u32 },
+            RegDesc { name: "r2".into(), ty: Type::I32, offset: (offset_of!(S, r) + 8) as u32 },
+            RegDesc { name: "r3".into(), ty: Type::I32, offset: (offset_of!(S, r) + 12) as u32 },
+            RegDesc { name: "v64".into(), ty: Type::I64, offset: offset_of!(S, v64) as u32 },
+        ],
+        spaces: vec![Space {
+            name: "ram".into(),
+            addr: Type::I32,
+            check_mask: !0xffffu64,
+            check_value: 0x8000_0000,
+            offset_mask: 0xffff,
+            storage: Storage::Bytes,
+            unaligned: true,
+            margin: false,
+            guarded: false,
+            protect: None,
+            dirty: Some(dirty_map),
+        }],
+        ..Default::default()
+    };
+    let layout = Layout {
+        cycles: offset_of!(S, cycles) as i32,
+        deadline: offset_of!(S, deadline) as i32,
+        pc: offset_of!(S, pc) as i32,
+        next: offset_of!(S, next) as i32,
+        bases: vec![offset_of!(S, ram) as i32],
+        stop: None,
+        links: None,
+        patch: false,
+        counts: true,
+        calls: None,
+    };
+    unsafe extern "C" fn load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
+        unreachable!()
+    }
+    unsafe extern "C" fn store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
+        unreachable!()
+    }
+
+    let setup =
+        Setup { guest: guest.clone(), layout: layout.clone(), handlers: Handlers { load, store, helpers: vec![] } };
+    let mut compiler = Compiler::new(setup, Tuning::default());
+    let mut mem = Memory::new_data(1 << 20);
+    let entry = compiler.entry(&mut mem);
+
+    let mut ram = vec![0u8; 0x10000];
+
+    for merged in [true, false] {
+        for &(bytes, cross_addr) in &[(2u8, 0x8000_003fu32), (4u8, 0x8000_003du32), (8u8, 0x8000_0039u32)] {
+            let acc = Access { space: SpaceId(0), bytes, big: true, signed: false };
+            let mut b = Builder::new(&guest, 0);
+            let addr = b.read(Reg(0));
+            let val = if bytes == 8 { b.read(Reg(4)) } else { b.read(Reg(1)) };
+            if merged {
+                // Load + single Store from same base: `checks::merge` merges Ask::Address ONLY,
+                // giving the store `Known::Address` so it hits `DI_MARK_DIRTY_INLINE`!
+                let prev = b.load(acc, if bytes == 8 { Type::I64 } else { Type::I32 }, addr, 0);
+                b.write(if bytes == 8 { Reg(4) } else { Reg(2) }, prev);
+            }
+            b.store(acc, addr, 0, val);
+            b.leave(Leave::Jump);
+            let mut f = b.finish();
+            if merged {
+                dragoon_ir::checks::merge(&guest, &mut f, &|_| false);
+                assert!(
+                    f.insts.iter().any(|inst| matches!(inst.op, Op::Store { known: Known::Address, .. })),
+                    "expected Known::Address store after merge (bytes={bytes})"
+                );
+            }
+            let region = compiler.compile(&f, &mut mem);
+
+            // Crossing block 0 -> block 1 (offset 64): BOTH dirty[0] and dirty[1] must be 1!
+            let mut s = S {
+                r: [cross_addr, 0x1122_3344, 0, 0],
+                v64: 0x0102_0304_0506_0708,
+                ram: ram.as_mut_ptr(),
+                dirty: [0; 0x10000 >> 6],
+                cycles: 0,
+                deadline: 100,
+                pc: 0,
+                next: NO_NEXT,
+            };
+            unsafe { entry.run(&region, (&raw mut s).cast(), &layout) };
+            assert_eq!(
+                (s.dirty[0], s.dirty[1], s.dirty[2]),
+                (1, 1, 0),
+                "store bytes={bytes} merged={merged} at {cross_addr:#x} must mark both blocks 0 and 1"
+            );
+
+            // Non-crossing store ending at byte 63 (offset 64 - bytes): only dirty[0] should be 1.
+            s.dirty.fill(0);
+            s.r[0] = 0x8000_0040 - u32::from(bytes);
+            unsafe { entry.run(&region, (&raw mut s).cast(), &layout) };
+            assert_eq!(
+                (s.dirty[0], s.dirty[1]),
+                (1, 0),
+                "interior store bytes={bytes} merged={merged} should only mark block 0"
+            );
+        }
+    }
+}
+
+/// Verifies `Check(Address) + Check(Tables)` on both sides of the two-mark limit (`<= 1 << shift` vs `> 1 << shift`).
+#[test]
+fn tables_check_two_mark_limit() {
+    #[repr(C)]
+    struct S {
+        r: [u32; 4],
+        ram: *mut u8,
+        dirty: [u8; 0x10000 >> 6],
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+    }
+    let dirty_map = ByteMap { base: Base::State, offset: offset_of!(S, dirty) as i32, shift: 6, beyond: 0 };
+    let guest = Guest {
+        regs: (0..4)
+            .map(|i| RegDesc { name: format!("r{i}"), ty: Type::I32, offset: (offset_of!(S, r) + i * 4) as u32 })
+            .collect(),
+        spaces: vec![Space {
+            name: "ram".into(),
+            addr: Type::I32,
+            check_mask: !0xffffu64,
+            check_value: 0x8000_0000,
+            offset_mask: 0xffff,
+            storage: Storage::Bytes,
+            unaligned: true,
+            margin: false,
+            guarded: false,
+            protect: None,
+            dirty: Some(dirty_map),
+        }],
+        ..Default::default()
+    };
+    let layout = Layout {
+        cycles: offset_of!(S, cycles) as i32,
+        deadline: offset_of!(S, deadline) as i32,
+        pc: offset_of!(S, pc) as i32,
+        next: offset_of!(S, next) as i32,
+        bases: vec![offset_of!(S, ram) as i32],
+        stop: None,
+        links: None,
+        patch: false,
+        counts: true,
+        calls: None,
+    };
+    unsafe extern "C" fn load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
+        unreachable!()
+    }
+    unsafe extern "C" fn store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
+        unreachable!()
+    }
+
+    let setup =
+        Setup { guest: guest.clone(), layout: layout.clone(), handlers: Handlers { load, store, helpers: vec![] } };
+    let mut compiler = Compiler::new(setup, Tuning { pinned: [Some(Reg(0)), None] });
+    let mut mem = Memory::new_data(1 << 20);
+    let entry = compiler.entry(&mut mem);
+
+    let mut ram = vec![0u8; 0x10000];
+
+    let acc4 = Access { space: SpaceId(0), bytes: 4, big: true, signed: false };
+    // Case 1: span = 64 bytes (end - lo1 = 63 <= 64): hits 2-mark `FusedCheckAddr32Tables2V` (r1) and `...P0` (r0).
+    for (reg_idx, label) in [(0u16, "P0"), (1u16, "V")] {
+        let mut b = Builder::new(&guest, 0);
+        let base = b.read(Reg(reg_idx));
+        let val = b.read(Reg(2));
+        b.store(acc4, base, 0, val);
+        b.store(acc4, base, 60, val);
+        b.leave(Leave::Jump);
+        let mut f = b.finish();
+        dragoon_ir::checks::merge(&guest, &mut f, &|_| false);
+        assert!(f.insts.iter().any(|i| matches!(i.op, Op::Check { ask: Ask::Tables, .. })));
+        let reg = compiler.compile(&f, &mut mem);
+
+        // Starting at offset 0x20: spans [0x20..0x60) -> blocks 0 and 1.
+        let mut s = S {
+            r: [0x8000_0020, 0x8000_0020, 0xdead_beef, 0],
+            ram: ram.as_mut_ptr(),
+            dirty: [0; 0x10000 >> 6],
+            cycles: 0,
+            deadline: 100,
+            pc: 0,
+            next: NO_NEXT,
+        };
+        let why = unsafe { entry.run(&reg, (&raw mut s).cast(), &layout) };
+        assert_eq!(why, Why::Left(Leave::Jump), "Tables2{label} in-bounds");
+        assert_eq!((s.dirty[0], s.dirty[1], s.dirty[2]), (1, 1, 0), "Tables2{label} must mark blocks 0 and 1");
+
+        // 1 byte past piece end: must fail with Why::Check and mark nothing!
+        s.dirty.fill(0);
+        s.r = [0x8000_ffc1, 0x8000_ffc1, 0xdead_beef, 0];
+        let why = unsafe { entry.run(&reg, (&raw mut s).cast(), &layout) };
+        assert_eq!(why, Why::Check, "Tables2{label} 1 byte past end must fail");
+        assert!(s.dirty.iter().all(|&d| d == 0), "Tables2{label} failed check must not set dirty marks");
+    }
+
+    // Case 2: span = 128 bytes (end - lo1 = 127 > 64): MUST fall back to looping `FusedCheckAddr32TablesFast`
+    // and mark ALL 3 touched blocks (0, 1, AND 2)!
+    let mut b_wide = Builder::new(&guest, 0);
+    let base = b_wide.read(Reg(1));
+    let val = b_wide.read(Reg(2));
+    b_wide.store(acc4, base, 0, val);
+    b_wide.store(acc4, base, 64, val);
+    b_wide.store(acc4, base, 124, val);
+    b_wide.leave(Leave::Jump);
+    let mut f_wide = b_wide.finish();
+    dragoon_ir::checks::merge(&guest, &mut f_wide, &|_| false);
+    assert!(f_wide.insts.iter().any(|i| matches!(i.op, Op::Check { ask: Ask::Tables, .. })));
+    let reg_wide = compiler.compile(&f_wide, &mut mem);
+
+    let mut s = S {
+        r: [0, 0x8000_0020, 0x1234_5678, 0],
+        ram: ram.as_mut_ptr(),
+        dirty: [0; 0x10000 >> 6],
+        cycles: 0,
+        deadline: 100,
+        pc: 0,
+        next: NO_NEXT,
+    };
+    let why = unsafe { entry.run(&reg_wide, (&raw mut s).cast(), &layout) };
+    assert_eq!(why, Why::Left(Leave::Jump));
+    assert_eq!(
+        (s.dirty[0], s.dirty[1], s.dirty[2], s.dirty[3]),
+        (1, 1, 1, 0),
+        "span > 1<<shift must mark middle block 1 as well as endpoints 0 and 2"
+    );
+}
+
+/// Verifies `fwiden` edge cases (+0, -0, subnormal, ±inf, QNaN, SNaN preserving payload) and two-NaN payloads
+/// through `FAdd`/`FMul`/`FSub` + `FToF` (`FusedF{mul,add,sub}32ToF64`) under both `NanRule::First` and `Signaling`.
+#[test]
+fn fwiden_edge_cases_and_two_nans() {
+    use dragoon_ir::sem;
+
+    #[repr(C)]
+    struct S {
+        in32: u32,
+        out64: u64,
+        a: u64,
+        b: u64,
+        out_add: u64,
+        out_sub: u64,
+        out_mul: u64,
+        ram: *mut u8,
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+    }
+    let make_guest = |nan: NanRule| Guest {
+        regs: vec![
+            RegDesc { name: "in32".into(), ty: Type::I32, offset: offset_of!(S, in32) as u32 },
+            RegDesc { name: "out64".into(), ty: Type::I64, offset: offset_of!(S, out64) as u32 },
+            RegDesc { name: "a".into(), ty: Type::I64, offset: offset_of!(S, a) as u32 },
+            RegDesc { name: "b".into(), ty: Type::I64, offset: offset_of!(S, b) as u32 },
+            RegDesc { name: "out_add".into(), ty: Type::I64, offset: offset_of!(S, out_add) as u32 },
+            RegDesc { name: "out_sub".into(), ty: Type::I64, offset: offset_of!(S, out_sub) as u32 },
+            RegDesc { name: "out_mul".into(), ty: Type::I64, offset: offset_of!(S, out_mul) as u32 },
+        ],
+        spaces: vec![Space {
+            name: "ram".into(),
+            addr: Type::I32,
+            check_mask: 0,
+            check_value: 0,
+            offset_mask: u32::MAX.into(),
+            storage: Storage::Bytes,
+            unaligned: true,
+            margin: false,
+            guarded: false,
+            protect: None,
+            dirty: None,
+        }],
+        nan,
+        ..Default::default()
+    };
+    let layout = Layout {
+        cycles: offset_of!(S, cycles) as i32,
+        deadline: offset_of!(S, deadline) as i32,
+        pc: offset_of!(S, pc) as i32,
+        next: offset_of!(S, next) as i32,
+        bases: vec![offset_of!(S, ram) as i32],
+        stop: None,
+        links: None,
+        patch: false,
+        counts: true,
+        calls: None,
+    };
+    unsafe extern "C" fn load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
+        unreachable!()
+    }
+    unsafe extern "C" fn store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
+        unreachable!()
+    }
+
+    // 1. Test `Cast::FWiden` (both `fwiden_v` and `fused_ld32be_fwiden_v`) on zeros, subnormals, infs, QNaN, SNaN.
+    let fwiden_cases: &[u32] = &[
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x0000_0001, // smallest positive subnormal
+        0x807f_ffff, // largest negative subnormal
+        0x3f80_0000, // +1.0
+        0x7f80_0000, // +inf
+        0xff80_0000, // -inf
+        0x7fc1_2345, // +QNaN with payload
+        0xffc5_4321, // -QNaN with payload
+        0x7f81_2345, // +SNaN with payload (must stay signaling, NOT quieted!)
+        0xff80_0001, // -SNaN with payload (must stay signaling, NOT quieted!)
+    ];
+    let guest_first = make_guest(NanRule::First);
+    let setup = Setup {
+        guest: guest_first.clone(),
+        layout: layout.clone(),
+        handlers: Handlers { load, store, helpers: vec![] },
+    };
+    let mut compiler = Compiler::new(setup, Tuning::default());
+    let mut mem = Memory::new_data(1 << 20);
+    let entry = compiler.entry(&mut mem);
+
+    let mut b_fw = Builder::new(&guest_first, 0);
+    let x = b_fw.read(Reg(0));
+    let w = b_fw.cast(Cast::FWiden, Type::I64, x);
+    b_fw.write(Reg(1), w);
+    b_fw.leave(Leave::Jump);
+    let reg_fw = compiler.compile(&b_fw.finish(), &mut mem);
+
+    let acc4 = Access { space: SpaceId(0), bytes: 4, big: true, signed: false };
+    let mut b_ldfw = Builder::new(&guest_first, 0);
+    let zero = b_ldfw.iconst(Type::I32, 0);
+    let lv = b_ldfw.load(acc4, Type::I32, zero, 0);
+    let lw = b_ldfw.cast(Cast::FWiden, Type::I64, lv);
+    b_ldfw.write(Reg(1), lw);
+    b_ldfw.leave(Leave::Jump);
+    let reg_ldfw = compiler.compile(&b_ldfw.finish(), &mut mem);
+
+    let mut ram = [0u8; 16];
+    for &bits in fwiden_cases {
+        let expect = sem::cast(Cast::FWiden, Type::I32, Type::I64, u64::from(bits));
+        let mut s = S {
+            in32: bits,
+            out64: 0,
+            a: 0,
+            b: 0,
+            out_add: 0,
+            out_sub: 0,
+            out_mul: 0,
+            ram: ram.as_mut_ptr(),
+            cycles: 0,
+            deadline: 100,
+            pc: 0,
+            next: NO_NEXT,
+        };
+        unsafe { entry.run(&reg_fw, (&raw mut s).cast(), &layout) };
+        assert_eq!(s.out64, expect, "fwiden_v mismatch for {bits:#010x}: got {:#018x}, want {expect:#018x}", s.out64);
+
+        ram[0..4].copy_from_slice(&bits.to_be_bytes());
+        s.out64 = 0;
+        unsafe { entry.run(&reg_ldfw, (&raw mut s).cast(), &layout) };
+        assert_eq!(
+            s.out64, expect,
+            "fused_ld32be_fwiden_v mismatch for {bits:#010x}: got {:#018x}, want {expect:#018x}",
+            s.out64
+        );
+    }
+
+    // 2. Test two NaN operands with distinct payloads (and QNaN vs SNaN) through FusedF{add,sub,mul}32ToF64
+    // under both NanRule::First and NanRule::Signaling.
+    let qnan_a = 0x7fc1_1111u32;
+    let qnan_b = 0xffc2_2222u32;
+    let snan_a = 0x7f83_3333u32;
+    let snan_b = 0xff84_4444u32;
+    let nan_pairs: &[(u32, u32)] = &[
+        (qnan_a, qnan_b),
+        (qnan_b, qnan_a),
+        (qnan_a, snan_b),
+        (snan_a, qnan_b),
+        (snan_a, snan_b),
+        (0x3f80_0000, qnan_b),
+        (0x3f80_0000, snan_b),
+        (0x7f80_0000, 0x0000_0000), // inf * 0 -> default NaN
+    ];
+
+    for nan_rule in [NanRule::First, NanRule::Signaling] {
+        let g = make_guest(nan_rule);
+        let setup =
+            Setup { guest: g.clone(), layout: layout.clone(), handlers: Handlers { load, store, helpers: vec![] } };
+        let mut comp = Compiler::new(setup, Tuning::default());
+        let mut m = Memory::new_data(1 << 20);
+        let ent = comp.entry(&mut m);
+
+        // Emit `FAdd(f32)` + `FToF(f32->f64)` (and Sub, Mul) to hit `FusedF{add,sub,mul}32ToF64`.
+        let mut bf = Builder::new(&g, 0);
+        let a64 = bf.read(Reg(2));
+        let b64 = bf.read(Reg(3));
+        let a32 = bf.cast(Cast::Trunc, Type::I32, a64);
+        let b32 = bf.cast(Cast::Trunc, Type::I32, b64);
+        let r_add32 = bf.bin(Bin::FAdd, a32, b32);
+        let r_add64 = bf.cast(Cast::FToF, Type::I64, r_add32);
+        let r_sub32 = bf.bin(Bin::FSub, a32, b32);
+        let r_sub64 = bf.cast(Cast::FToF, Type::I64, r_sub32);
+        let r_mul32 = bf.bin(Bin::FMul, a32, b32);
+        let r_mul64 = bf.cast(Cast::FToF, Type::I64, r_mul32);
+        bf.write(Reg(4), r_add64);
+        bf.write(Reg(5), r_sub64);
+        bf.write(Reg(6), r_mul64);
+        bf.leave(Leave::Jump);
+        let reg_f = comp.compile(&bf.finish(), &mut m);
+
+        for &(pa, pb) in nan_pairs {
+            let mut s = S {
+                in32: 0,
+                out64: 0,
+                a: u64::from(pa),
+                b: u64::from(pb),
+                out_add: 0,
+                out_sub: 0,
+                out_mul: 0,
+                ram: ram.as_mut_ptr(),
+                cycles: 0,
+                deadline: 100,
+                pc: 0,
+                next: NO_NEXT,
+            };
+            unsafe { ent.run(&reg_f, (&raw mut s).cast(), &layout) };
+            for (op, got, name) in
+                [(Bin::FAdd, s.out_add, "fadd"), (Bin::FSub, s.out_sub, "fsub"), (Bin::FMul, s.out_mul, "fmul")]
+            {
+                let res32 = sem::bin(nan_rule, op, Type::I32, u64::from(pa), u64::from(pb));
+                let expect = sem::cast(Cast::FToF, Type::I32, Type::I64, res32);
+                assert_eq!(
+                    got, expect,
+                    "fused_{name}32_to_f64 ({nan_rule:?}) mismatch for ({pa:#010x}, {pb:#010x}): got {got:#018x}, want {expect:#018x}"
+                );
+            }
+        }
+    }
 }
 
 /// Keeps guests out of `dragoon-interp`.

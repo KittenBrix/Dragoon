@@ -240,6 +240,7 @@ static void flush_state_for_exit(
     if (cold->eval_count > 0) {
         eval_cold_temps(cold, vregs, acc_i, acc_f, pin0, pin1, eval_vals);
     }
+    di_shadow_store(setup, state, vregs);
     flush_pins_to_state(setup, state, pin0, pin1);
     flush_writes_to_state(state, vregs, acc_i, acc_f, pin0, pin1, cold, eval_vals);
     if (setup->counts) {
@@ -258,9 +259,17 @@ static void flush_state_for_exit(
     }
 }
 
+#ifdef DRAGOON_INTERP_PROFILE
+extern uint64_t g_di_prof_cold_exits;
+extern uint64_t g_di_prof_calls;
+#endif
+
 DRAGOON_INTERP_COLD uint64_t di_cold_exit(
     uint8_t *state, int64_t cyc, uint64_t *vregs, uint64_t acc_i, double acc_f,
     uint64_t pin0, uint64_t pin1, const DragoonColdExit *cold) {
+#ifdef DRAGOON_INTERP_PROFILE
+    g_di_prof_cold_exits++;
+#endif
     const DragoonInterpSetup *setup = di_frame(vregs)->setup;
     flush_state_for_exit(setup, state, cyc, vregs, acc_i, acc_f, pin0, pin1, cold);
     return (uint64_t)(uintptr_t)cold->runtime_exit;
@@ -450,6 +459,23 @@ DRAGOON_INTERP_COLD uint64_t di_load_general(
         return 0;
     }
 
+    if (cold->space_id == 0 && setup->has_fast_window && cold->bytes <= 8u) {
+        uint32_t off = (uint32_t)addr - setup->fw_base;
+        if (off <= setup->fw_len - (uint32_t)cold->bytes) {
+            const uint8_t *p = mem + (intptr_t)setup->fw_host_offset + (uintptr_t)off;
+            uint64_t raw;
+            switch (cold->bytes) {
+            case 1: raw = *p; break;
+            case 2: raw = cold->big ? di_bswap16(di_rd16(p)) : di_rd16(p); break;
+            case 4: raw = cold->big ? di_bswap32(di_rd32(p)) : di_rd32(p); break;
+            default: raw = cold->big ? di_bswap64(di_rd64(p)) : di_rd64(p); break;
+            }
+            uint64_t val = extend_loaded(raw, cold->bytes, cold->signed_ext, cold->dst_ty);
+            write_dst_scalar(cold->dst_loc_kind, cold->dst_slot, val, vregs, acc_i, acc_f, pin0, pin1);
+            return 0;
+        }
+    }
+
     if (cold->bytes == 16) {
         /* Vector slow load leaves with Why::Guard. */
         flush_state_for_exit(setup, state, *cyc, vregs, *acc_i, *acc_f, *pin0, *pin1, cold);
@@ -522,6 +548,21 @@ DRAGOON_INTERP_COLD uint64_t di_store_general(
     if (sp->guarded && cold->known != 0 && setup->leave_on_fault) {
         flush_state_for_exit(setup, state, *cyc, vregs, acc_i, acc_f, *pin0, *pin1, cold);
         return (uint64_t)(uintptr_t)cold->runtime_exit;
+    }
+
+    /* Optional secondary fast window (for Space 0 non-guarded checked spaces). */
+    if (cold->space_id == 0 && setup->has_fast_window && cold->bytes <= 8u) {
+        uint32_t off = (uint32_t)addr - setup->fw_base;
+        if (off <= setup->fw_len - (uint32_t)cold->bytes) {
+            uint8_t *p = mem + (intptr_t)setup->fw_host_offset + (uintptr_t)off;
+            switch (cold->bytes) {
+            case 1: *p = (uint8_t)val; break;
+            case 2: di_wr16(p, cold->big ? di_bswap16((uint16_t)val) : (uint16_t)val); break;
+            case 4: di_wr32(p, cold->big ? di_bswap32((uint32_t)val) : (uint32_t)val); break;
+            case 8: di_wr64(p, cold->big ? di_bswap64(val) : val); break;
+            }
+            return 0;
+        }
     }
 
     /* Optional write-gather pipe (for Space 0 non-guarded checked spaces). */
@@ -683,7 +724,7 @@ DRAGOON_INTERP_COLD uint64_t di_check_general(
         uint64_t len = (uint64_t)((int64_t)hi - (int64_t)lo);
         uint64_t mask_inv = sp->addr64 ? ~sp->check_mask : (uint32_t)~sp->check_mask;
         uint64_t piece_size = mask_inv + 1u;
-        int ok = aligned && ((start & sp->check_mask) == sp->check_value) && ((start & sp->offset_mask) + len <= piece_size);
+        int ok = aligned && ((start & sp->check_mask) == sp->check_value) && ((start & mask_inv) + len <= piece_size);
         if (ok) return 0;
         flush_state_for_exit(setup, state, cyc, vregs, acc_i, acc_f, pin0, pin1, cold);
         return (uint64_t)(uintptr_t)cold->runtime_exit;
@@ -746,6 +787,9 @@ DRAGOON_INTERP_COLD uint64_t di_check_general(
 DRAGOON_INTERP_COLD void di_call_helper(
     uint8_t *state, int64_t *cyc, uint64_t *vregs, uint64_t *acc_i, double *acc_f,
     uint64_t *pin0, uint64_t *pin1, const DragoonColdExit *cold) {
+#ifdef DRAGOON_INTERP_PROFILE
+    g_di_prof_calls++;
+#endif
     const DragoonInterpSetup *setup = di_frame(vregs)->setup;
     uint64_t args[4] = { 0, 0, 0, 0 };
     for (uint8_t i = 0; i < cold->helper_n; i++) {
@@ -759,6 +803,7 @@ DRAGOON_INTERP_COLD void di_call_helper(
         uint64_t d = di_rd64(state + setup->off_deadline);
         *cyc = (int64_t)(c - d);
     }
+    di_shadow_load(setup, state, vregs);
     reload_pins_from_state(setup, state, pin0, pin1);
     if (cold->dst_ty == 1) r = (uint32_t)r;
     else if (cold->dst_ty == 0) r &= 1u;

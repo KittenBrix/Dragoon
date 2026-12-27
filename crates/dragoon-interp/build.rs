@@ -17,6 +17,7 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=DRAGOON_CC");
     println!("cargo:rerun-if-env-changed=CC");
+    println!("cargo:rerun-if-env-changed=DRAGOON_INTERP_PROFILE");
 
     let cc = env::var("DRAGOON_CC")
         .or_else(|_| env::var("CC"))
@@ -51,6 +52,9 @@ fn main() {
         if env::var("HOST").ok().as_deref() != Some(target.as_str()) {
             flags.push(format!("--target={target}"));
         }
+    }
+    if env::var("DRAGOON_INTERP_PROFILE").is_ok() {
+        flags.push("-DDRAGOON_INTERP_PROFILE=1".into());
     }
     if target_os == "windows" {
         flags.push("-D_CRT_SECURE_NO_WARNINGS".into());

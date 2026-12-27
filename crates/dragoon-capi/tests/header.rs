@@ -38,6 +38,9 @@ fn the_header_matches() {
         dragoon_marks = Marks { table shift beyond }
         dragoon_loaded = SlowLoaded { value leave }
         dragoon_pipe = CapiPipe { mask value cur end }
+        dragoon_fast_window = CapiFastWindow { base len host_offset }
+        dragoon_interp_chain = CapiInterpChain { first_op second_op third_op handler }
+        dragoon_interp_options = InterpOptions { fast_window chains chain_count }
         dragoon_ppc_registers = Registers { gpr fpr cr lr ctr ca gqr reserve reserved }
         dragoon_ppc_memory = PpcMemory {
             check_mask check_value offset_mask load store fast_store pipe dirty dirty_in_memory has_msr msr has_pending pending guarded low

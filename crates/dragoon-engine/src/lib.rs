@@ -242,6 +242,8 @@ struct Inner {
     /// The guest's helper for [`Hook::Call`].
     replace: HelperId,
     table: Table,
+    /// Monotonically bumped whenever an existing `table` entry is cleared or replaced.
+    link_epoch: Arc<AtomicU64>,
     seen: OnceLock<Seen>,
     /// The way into compiled code.
     entry: AtomicUsize,
@@ -291,7 +293,9 @@ impl Engine {
         let table = Table::new(links);
         let layout = Layout { links: Some(Links::Direct(table.links())), ..config.layout.clone() };
         let setup = Setup { guest, layout, handlers: config.handlers.clone() };
-        let first = (config.backend)(setup.clone());
+        let link_epoch = Arc::new(AtomicU64::new(1));
+        let mut first = (config.backend)(setup.clone());
+        first.set_link_epoch(link_epoch.clone());
         let executable = first.executable();
         let threads = config.threads;
         let inner = Arc::new(Inner {
@@ -302,6 +306,7 @@ impl Engine {
             decoder,
             replace,
             table,
+            link_epoch,
             seen: OnceLock::new(),
             entry: AtomicUsize::new(0),
             stop,

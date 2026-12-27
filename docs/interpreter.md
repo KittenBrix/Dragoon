@@ -5,47 +5,79 @@ allocate executable memory (such as iOS). It implements `dragoon_runtime::Backen
 linking, hooks, invalidation, and background `precompile` machinery as [the x86-64 backend](x64.md), while emitting
 bytecode into read-write data memory (`Backend::executable() == false`).
 
-**Goal:** at most 2.5 times the cycles of the [x86-64 backend](x64.md) on the same game code (4× original target).
+**Goal:** at most 2.5 times the cycles of the [x86-64 backend](x64.md) on the same game code.
 
 ## Architecture
 
 1. **Optimize first, then interpret.** `dragoon_interp::Compiler` runs after all IR passes (`Shape::BEST`, forwarding,
-   liveness). Exact CFG block-level liveness and lifetime-hole phi coalescing assign virtual register slots, `ZExt` /
-   safe `Trunc(I64 -> I32)` aliases are elided, and common `Tick` counts are hoisted across single-predecessor branches.
+   liveness). Linear-time intra-block adjacency scheduling sinks single-use pure SSA ops immediately before their
+   consumer without ever moving guest memory accesses or barriers. Exact CFG block-level liveness, lifetime-hole phi
+   coalescing, `ZExt` / safe `Trunc(I64 -> I32)` alias elision, and single-predecessor `Tick` hoisting minimize bytecode
+   and slot traffic.
 2. **No central loop.** Bytecode handlers live in C (`crates/dragoon-interp/c/interp.c`, `fused.h`, `cold.c`), compiled
    with Clang using `__attribute__((preserve_none))` and `__attribute__((musttail))`. Every instruction ends with a
-   direct tail-call jump to the next handler with zero stack frame.
-3. **8-byte table-threaded bytecode.** Each instruction is one 64-bit word (`[15:0]=opcode`, `[23:16]=a`, `[31:24]=b`,
-   `[63:32]=imm32` or `c,d,hi16`), stored in non-executable data arenas (`Arena::new_data`).
-4. **Hot values stay in CPU registers across tail calls:**
+   direct tail-call jump to the next handler with zero stack frame. Every conditional guest branch has separate taken
+   and fallthrough tail-call dispatch sites so the branch predictor tracks each path independently.
+3. **8-byte 1-load computed-dispatch bytecode.** Each instruction is one 64-bit word (`[15:0]=handler_offset`,
+   `[23:16]=a`, `[31:24]=b`, `[63:32]=imm32` or `c,d,hi16`), stored in non-executable data arenas (`Arena::new_data`).
+   All built-in and emulator-supplied handlers are placed in one contiguous linker section (`dragoon_interp` on ELF,
+   `__TEXT,__dragoon_interp` on Mach-O, `.di$a` on PE) aligned to 8 bytes. The low 16 bits of each instruction encode
+   `(handler_addr - handler_base) >> 3`, eliminating the dependent dispatch-table load (`handler_base + (op << 3)`).
+4. **Hot values stay in CPU registers and direct guest-register shadow slots:**
    - `acc_i` and `acc_f`: the last integer and floating-point result (zero-store forwarding skips writing `vregs` when
      the next handler consumes `acc_i`/`acc_f` directly, avoiding the 6.4-cycle store-to-load forwarding penalty on
      Apple M1–M4)
-   - `pin0` and `pin1`: two guest registers configured via `Tuning::pinned` (e.g. `r1` and `r3` for 32-bit PowerPC)
-   - `cyc` (cycles minus deadline), `ram` (biased Space 0 base), `pc`, `state`, `vregs`, `table`, and `insn`
+   - `pin0` and `pin1`: up to two guest registers configured via `Tuning::pinned` (e.g. `r1` alone for 32-bit PowerPC so
+     `r3` avoids pin-to-vreg spill traffic on general ALU/load/branch ops)
+   - **Direct guest-register shadowing:** scalar guest registers are shadowed directly in `frame.vregs[0..shadow_count]`
+     across region execution, synced in contiguous runs via `di_shadow_load`/`di_shadow_store` (AVX2-vectorized on
+     x86-64, 4-wide auto-vectorized elsewhere) only at entry, exit, and helper calls. Write-back coalescing writes
+     single-block results directly into a register's shadow slot when safe across intervening exits.
+   - `cyc` (cycles minus deadline), `ram` (biased Space 0 base), `pc`, `state`, `vregs`, `handler_base`, and `insn`
 5. **Direct in-place links.** Direct region jumps hold a target bytecode pointer that `set_jump` atomically patches in
    place (`Ordering::Release`) because bytecode lives in read-write data memory. Computed jumps use inline leaf
    `LinkDirectTbl` / `LinkHashedTbl` handlers with cold miss tailcalls.
-6. **Rare work out of the way.** Slow exits, slow memory devices, pipe/fast-store fallbacks, and rare floating-point
-   edge cases (midway `fma_single`, subnormals, NaN payload rules) live in `DRAGOON_INTERP_COLD` `preserve_none`
+6. **Hot handler fast paths and out-of-line cold work.** Single-piece 32-bit range checks use a 1-compare, 0-frame-load
+   check (`start = base + (lo - check_value); if (start > piece - len) cold`). Range check + dirty marks (`Tables2`)
+   emit two unconditional marks with no loop when `end - lo1 <= 1 << shift`. Inline checked and dirty stores mark both
+   boundary blocks branchlessly (safe for `beyond = 0`). `fwiden` uses direct float-to-double conversion with only NaNs
+   tail-calling cold, and fused `f32 -> f64` ops stay zero-frame via cold NaN tailcalls. Slow exits, devices,
+   `FastWindow` / write-gather pipe fallbacks, and rare FP edge cases live in `DRAGOON_INTERP_COLD` `preserve_none`
    tailcalls (`c/cold.c`). Pure expressions used only on cold exits (`VLoc::ColdOnly`) are omitted from the hot bytecode
    stream and rematerialized on exit by `eval_cold_temps`.
-7. **Guest-agnostic core + emulator superinstructions.** Dragoon itself names no guest (`interpreter_names_no_guest`).
-   Built-in handlers in `c/fused.h` cover generic IR fusions (add+cmp+branch, poll+tick+move+jump, masked/indexed
-   loads, widened FP loads, cut FP stores, register gather/scatter). Downstream emulators plug in profile-selected,
-   game-specific superinstructions via `include/dragoon_interp.h` and `dragoon_interp::CustomOp` (`encode_custom`,
-   `base_handler`) without encoding game or console details into Dragoon.
+7. **Guest-agnostic core + emulator superinstructions and direct chains.** Dragoon itself names no guest
+   (`interpreter_names_no_guest`). Built-in handlers in `c/fused.h` cover generic IR fusions. Downstream emulators plug
+   in profile-selected, game-specific superinstructions (`CustomOp`) and 2-op / 3-op direct-chained handlers
+   (`CustomChain`, `DRAGOON_INTERP_CHAIN_TO`) via `include/dragoon_interp.h` without encoding game or console details
+   into Dragoon. Direct-chained handlers execute the first op's body and branch directly (`jmp` / ARM64 `b`) to the next
+   handler without an indirect dispatch.
 8. **Zero executable memory.** `Engine::new` queries `backend.executable()` and maps read-write data arenas when
    `false`; `dragoon_interp_enter` is a static C function in `.text`. Verified on Linux against `/proc/self/maps`
-   (`no_executable_memory_anywhere` and `ppc_interp_capi_matches_jit`).
-9. **C API.** `dragoon_ppc_interp_new` and `dragoon_ppc_interp_memory_new` in `crates/dragoon-capi/include/dragoon.h`
-   expose the interpreter for PowerPC (pinning `r1` and `r3`) with full checked memory, dirty marks, write-gather pipe,
-   fast-store, MSR, hooks, and `precompile` support.
+   (`no_executable_memory_anywhere` and `ppc_interp_capi_matches_jit`). Cross-compiles cleanly with
+   `clang --target=aarch64-apple-ios -ffreestanding -O3`.
+9. **C API.** `dragoon_ppc_interp_new`, `dragoon_ppc_interp_memory_new`, and `dragoon_ppc_interp_memory_new_ex` in
+   `crates/dragoon-capi/include/dragoon.h` expose the interpreter for PowerPC (pinning `r1`) with checked memory, dirty
+   marks, write-gather pipe, fast-store, `FastWindow`, MSR, hooks, `precompile`, and emulator-supplied `chains`.
 10. **Exact.** Verified bit-for-bit against the reference interpreters across `dragoon-interp`, `dragoon-ppc` (plain,
     pinned, 4-core self-modifying + atomic `lwarx`/`stwcx.`, engine hooks/flushes), `dragoon-mips` (plain, pinned, edge
-    cases), and `dragoon-capi`.
+    cases), and `dragoon-capi`, plus 26 deliberate mutants in `tools/mutants.py`.
 
 ## Measurements
+
+### Real-game 32-bit PowerPC rollback replay benchmark (Emissary, 3 alternating rounds per replay)
+
+Measured on x86-64 (pinned cores `8-15,24-31`, rollback distance 4, frames `[600, 2400)`, 3 alternating rounds of
+`dragoon-x64` JIT vs `dragoon-interp` with emulator-owned 340 2-op + 45 3-op direct chains and pure-leaf HLEs; mean
+with min–max range across rounds):
+
+| Replay | `x64` cycles | `interp` cycles | `interp / x64` | `interp` branch misses | `interp` shown / resim / update (ms) | Checksum mismatches |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `8175b1a7dd5d` | 79.86B (79.21–81.05B) | 167.41B (167.32–167.54B) | **2.096×** | 1.865B (1.861–1.868B) | 3.792 / 2.190 / 10.601 | 0 / 6,832 |
+| `9cd3ced6f809` | 88.57B (88.38–88.67B) | 181.61B (180.80–182.92B) | **2.051×** | 1.983B (1.977–1.990B) | 4.121 / 2.419 / 11.630 | 0 / 6,799 |
+| `a7126322e6c0` | 88.85B (88.66–89.18B) | 184.65B (184.49–184.75B) | **2.078×** | 2.080B (2.079–2.081B) | 4.171 / 2.476 / 11.868 | 0 / 6,799 |
+| **geometric mean** | — | — | **2.075×** | — | — | **0 / 20,430** |
+
+### Microbenchmarks (16 alternating layouts, baseline before direct shadowing & emulator chains)
 
 Measured with 16 alternating code and data layouts (`LAYOUTS=16`) on x86-64 (CPU cycles per guest instruction, mean
 with min–max range):
@@ -87,15 +119,16 @@ Compile time (19 regions, 6,762 IR insts, median of 16): `best` 7.69 ms (54.5 KB
 Compile time (727 regions, 350,872 IR insts, median of 16): `best` 286.4 ms (2.83 MB code) vs `interp` **213.2 ms**
 (3.25 MB bytecode).
 
-### Why game captures lag kernels (and next steps on Apple Silicon)
+### Why direct chains and Apple Silicon matter
 
-- **Indirect branch prediction dominates large code:** across 727 game regions (~290k bytecode ops), indirect dispatch
-  between generic handlers overflows the CPU's indirect branch predictor (~1.7 branch misses per guest instruction on
-  x86-64). Profile-selected game superinstructions plugged in by the emulator via `CustomOp` (`include/dragoon_interp.h`)
-  halve dynamic dispatches and collapse indirect-branch pressure.
+- **Indirect branch prediction dominates large code:** without emulator-supplied direct chains, indirect dispatch across
+  large game code overflows the CPU's indirect branch predictor (~2.9B branch misses on the Project+ replay). Plugging
+  in 340 2-op + 45 3-op direct chains from the emulator via `CustomChain` (`DRAGOON_INTERP_CHAIN_TO`) cuts branch misses
+  by 36% (to ~1.86B) and brings full-game cycles down to **2.075×** of `dragoon-x64` JIT across 3 ranked replays with
+  zero game knowledge inside Dragoon.
 - **Apple Silicon (M1–M4) vs x86-64:** x86-64 hides much of what `acc_i`/`acc_f` forwarding and pinned registers save
   because store-to-load forwarding takes ~1 cycle on Zen vs 6.4 cycles on M1
   ([Ertl](https://www.complang.tuwien.ac.at/anton/memdep/)). Cross-compilation with `clang --target=aarch64-apple-ios
-  -O3` confirms hot handlers such as `_h_add32_ai_a` and `_h_add32_p0i_a` compile to 6 ARM64 instructions with zero
-  stack frame and zero `vregs` memory traffic; real hardware profiling on Apple Silicon is needed to tune superinstruction
-  selection for the 2.5× target.
+  -ffreestanding -O3` confirms hot built-in handlers and emulator direct chains compile to tight ARM64 code with direct
+  `b` branches and zero stack frames; hardware profiling on Apple Silicon can further tune FP register handling and
+  chain selection.

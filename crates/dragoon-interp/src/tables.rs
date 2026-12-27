@@ -1,16 +1,18 @@
 //! C-ABI runtime structures shared between Rust (`dragoon-interp`) and C (`interp.c`, `cold.c`).
 
 use crate::ops::{BASE_OP_COUNT, MAX_OPS};
-use crate::{CustomOp, Quick, Tuning};
+use crate::{CustomChain, CustomOp, Quick, Tuning};
 use dragoon_ir::Type;
 use dragoon_ir::guest::{Base, NanRule, Storage};
 use dragoon_runtime::{Exit, Links, Setup};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
 /// Location tag mirrored with `enum DragoonInterpLocKind` in `dragoon_interp.h`.
 pub const LOC_VREG: u8 = 0;
 pub const LOC_ACC_I: u8 = 1;
+pub const LOC_ACC_F: u8 = 2;
 pub const LOC_PIN0: u8 = 3;
 pub const LOC_PIN1: u8 = 4;
 pub const LOC_CONST: u8 = 5;
@@ -71,6 +73,17 @@ pub struct CSpace {
     pub ram_bias: u64,
 }
 
+/// Mirror of `DragoonShadowRun` in `dragoon_interp.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CShadowRun {
+    pub state_off: u32,
+    pub vreg_start: u16,
+    pub count: u16,
+    pub ty: u8,
+    pub _pad: [u8; 3],
+}
+
 /// Mirror of `DragoonInterpSetup` in `dragoon_interp.h`.
 #[repr(C)]
 #[derive(Debug)]
@@ -126,9 +139,19 @@ pub struct CSetup {
     pub pipe_value: u64,
     pub pipe_cur_off: i32,
     pub pipe_end_off: i32,
+    pub has_fast_window: u8,
+    pub _pad2: [u8; 3],
+    pub fw_base: u32,
+    pub fw_len: u32,
+    pub fw_host_offset: i32,
     pub spaces: *const CSpace,
     pub space_count: u32,
+    pub handler_base: *const c_void,
     pub table: *const usize,
+    pub link_epoch_ptr: *const u64,
+    pub shadow_runs: *const CShadowRun,
+    pub shadow_run_count: u32,
+    pub shadow_reg_count: u32,
 }
 
 unsafe impl Send for CSetup {}
@@ -231,7 +254,14 @@ pub struct OwnedSetup {
     pub _spaces: Box<[CSpace]>,
     pub _helpers: Box<[*const c_void]>,
     pub _table: Box<[usize]>,
+    pub op_enc: Box<[u16; MAX_OPS]>,
+    pub _link_epoch: Option<Arc<std::sync::atomic::AtomicU64>>,
+    pub _shadow_runs: Box<[CShadowRun]>,
+    pub reg_shadow: Box<[Option<u8>]>,
+    pub shadow_count: u8,
     pub custom_ops: Vec<Arc<CustomOp>>,
+    pub chain2_map: HashMap<(u16, u16), u16>,
+    pub chain3_map: HashMap<(u16, u16, u16), u16>,
     /// Whether Space 0 uses biased unmasked fast loads/stores (`ram + (u32)addr`).
     pub space0_unmasked_32: bool,
     /// Whether Space 0 uses masked fast loads/stores (`ram + ((u32)addr & offset_mask)`).
@@ -264,10 +294,19 @@ unsafe extern "sysv64" {
 }
 
 impl OwnedSetup {
-    pub fn new(setup: Setup, tuning: Tuning, quick: Quick, custom_ops: Vec<Arc<CustomOp>>) -> Arc<Self> {
+    pub fn new(
+        setup: Setup,
+        tuning: Tuning,
+        quick: Quick,
+        custom_ops: Vec<Arc<CustomOp>>,
+        custom_chains: Vec<CustomChain>,
+    ) -> Arc<Self> {
         let base_count = unsafe { dragoon_interp_base_op_count() };
         assert_eq!(base_count, u32::from(BASE_OP_COUNT), "C/Rust opcode table count mismatch");
-        assert!(usize::from(BASE_OP_COUNT) + custom_ops.len() <= MAX_OPS, "too many custom superinstructions");
+        assert!(
+            usize::from(BASE_OP_COUNT) + custom_ops.len() + custom_chains.len() <= MAX_OPS,
+            "too many custom superinstructions and chains"
+        );
 
         let mut table = vec![0usize; MAX_OPS];
         let base_ptr = unsafe { dragoon_interp_base_table() };
@@ -276,12 +315,48 @@ impl OwnedSetup {
         for (i, custom) in custom_ops.iter().enumerate() {
             table[usize::from(BASE_OP_COUNT) + i] = custom.handler;
         }
+        let chain_base = usize::from(BASE_OP_COUNT) + custom_ops.len();
+        for (i, ch) in custom_chains.iter().enumerate() {
+            table[chain_base + i] = ch.handler;
+        }
+        let active_count = chain_base + custom_chains.len();
+        let min_handler = table[..active_count].iter().copied().filter(|&a| a != 0).min().unwrap_or(0);
+        let handler_base = min_handler & !7usize;
+        let mut op_enc = Box::new([0u16; MAX_OPS]);
+        for (i, &addr) in table[..active_count].iter().enumerate() {
+            if addr == 0 {
+                continue;
+            }
+            let delta = addr.checked_sub(handler_base).expect("handler below handler_base");
+            assert_eq!(delta & 7, 0, "handler {i} at {addr:#x} is not 8-byte aligned");
+            let shifted = delta >> 3;
+            assert!(
+                shifted <= u16::MAX as usize,
+                "handler {i} at {addr:#x} exceeds 512 KiB span from {handler_base:#x} (delta={delta})"
+            );
+            op_enc[i] = shifted as u16;
+        }
+        let mut chain2_map = HashMap::new();
+        let mut chain3_map = HashMap::new();
+        for (i, ch) in custom_chains.iter().enumerate() {
+            let enc_id = op_enc[chain_base + i];
+            if ch.third_op == u16::MAX {
+                chain2_map.insert((ch.first_op, ch.second_op), enc_id);
+            } else {
+                chain3_map.insert((ch.first_op, ch.second_op, ch.third_op), enc_id);
+            }
+        }
         let table = table.into_boxed_slice();
 
         let base_kind = |b: Base| match b {
             Base::State => 0u8,
             Base::Memory => 1u8,
             Base::Zero => 2u8,
+        };
+
+        let (has_fast_window, fw_base, fw_len, fw_host_offset) = match quick.fast_window {
+            Some(fw) if fw.len > 0 => (1, fw.base, fw.len, fw.host_offset),
+            _ => (0, 0, 0, 0),
         };
 
         let mut spaces = Vec::with_capacity(setup.guest.spaces.len());
@@ -336,6 +411,68 @@ impl OwnedSetup {
                 pin_off[i] = d.offset;
             }
         }
+
+        // Shadow non-pinned, non-overlapping scalar guest registers directly in `frame.vregs[0..shadow_count]`.
+        const MAX_SHADOW_REGS: usize = 128;
+        let reg_size = |ty: Type| -> u32 {
+            match ty {
+                Type::I1 => 1,
+                Type::I32 => 4,
+                Type::I64 => 8,
+                Type::V128 => 16,
+            }
+        };
+        let mut reg_shadow = vec![None; setup.guest.regs.len()];
+        let mut candidates: Vec<(u8, u32, usize)> = Vec::new();
+        for (i, d) in setup.guest.regs.iter().enumerate() {
+            let r = dragoon_ir::guest::Reg(i as u16);
+            if tuning.pinned[0] == Some(r) || tuning.pinned[1] == Some(r) || d.ty == Type::V128 {
+                continue;
+            }
+            let s_i = d.offset;
+            let e_i = s_i.saturating_add(reg_size(d.ty));
+            let overlaps = setup.guest.regs.iter().enumerate().any(|(j, other)| {
+                if j == i {
+                    return false;
+                }
+                let s_j = other.offset;
+                let e_j = s_j.saturating_add(reg_size(other.ty));
+                s_i < e_j && s_j < e_i
+            });
+            if overlaps {
+                continue;
+            }
+            let ty_code = match d.ty {
+                Type::I1 => 0u8,
+                Type::I32 => 1u8,
+                Type::I64 => 2u8,
+                Type::V128 => unreachable!(),
+            };
+            candidates.push((ty_code, d.offset, i));
+        }
+        // Group contiguous same-type registers by `(ty, offset)` for compact vectorized runs.
+        candidates.sort_unstable_by_key(|&(ty, off, _)| (ty, off));
+        candidates.truncate(MAX_SHADOW_REGS);
+        let shadow_count = candidates.len() as u8;
+        let mut shadow_runs: Vec<CShadowRun> = Vec::new();
+        for (slot, &(ty, off, reg_idx)) in candidates.iter().enumerate() {
+            reg_shadow[reg_idx] = Some(slot as u8);
+            let stride = match ty {
+                0 => 1u32,
+                1 => 4u32,
+                _ => 8u32,
+            };
+            if let Some(last) = shadow_runs.last_mut()
+                && last.ty == ty
+                && last.state_off + u32::from(last.count) * stride == off
+            {
+                last.count += 1;
+            } else {
+                shadow_runs.push(CShadowRun { state_off: off, vreg_start: slot as u16, count: 1, ty, _pad: [0; 3] });
+            }
+        }
+        let shadow_runs = shadow_runs.into_boxed_slice();
+        let reg_shadow = reg_shadow.into_boxed_slice();
 
         let (link_kind, link_shift, link_bits, link_twice, link_table_off, link_start, link_count) =
             match setup.layout.links {
@@ -443,9 +580,19 @@ impl OwnedSetup {
             pipe_value,
             pipe_cur_off,
             pipe_end_off,
+            has_fast_window,
+            _pad2: [0; 3],
+            fw_base,
+            fw_len,
+            fw_host_offset,
             spaces: spaces.as_ptr(),
             space_count: spaces.len() as u32,
+            handler_base: handler_base as *const c_void,
             table: table.as_ptr(),
+            link_epoch_ptr: std::ptr::null(),
+            shadow_runs: shadow_runs.as_ptr(),
+            shadow_run_count: shadow_runs.len() as u32,
+            shadow_reg_count: u32::from(shadow_count),
         });
 
         let space0 = setup.guest.spaces.first();
@@ -474,7 +621,14 @@ impl OwnedSetup {
             _spaces: spaces,
             _helpers: helpers,
             _table: table,
+            op_enc,
+            _link_epoch: None,
+            _shadow_runs: shadow_runs,
+            reg_shadow,
+            shadow_count,
             custom_ops,
+            chain2_map,
+            chain3_map,
             space0_unmasked_32,
             space0_masked_32,
             space0_flat: space0_flat_b,

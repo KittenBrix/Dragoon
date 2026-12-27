@@ -9,8 +9,8 @@
 
 use crate::ops::{BASE_OP_COUNT, Op, enc, enc_abcd, enc_lohi, enc_raw};
 use crate::tables::{
-    CColdEval, CColdExit, CRegWrite, LOC_ACC_I, LOC_CONST, LOC_EVAL, LOC_NONE, LOC_PIN0, LOC_PIN1, LOC_VEC, LOC_VREG,
-    OwnedSetup, RegionTables,
+    CColdEval, CColdExit, CRegWrite, LOC_ACC_F, LOC_ACC_I, LOC_CONST, LOC_EVAL, LOC_NONE, LOC_PIN0, LOC_PIN1, LOC_VEC,
+    LOC_VREG, OwnedSetup, RegionTables,
 };
 use dragoon_ir::guest::{NanRule, Reg};
 use dragoon_ir::ir::{
@@ -43,6 +43,17 @@ enum VLoc {
     Pin1,
     VReg(u8),
     Vec(u8),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DeferredSync {
+    None,
+    Pin(u8, u8),
+    Put32_2(u8, u16, u8, u16),
+    Put32Imm(u32, u32),
+    Mov1(u8, u8),
+    Mov2(u8, u8, u8, u8),
+    Const32(u8, u32),
 }
 
 /// Output of lowering a single region, ready to be copied into `Memory`.
@@ -95,6 +106,8 @@ pub struct Scratch {
     uses: Vec<u32>,
     snap_or_edge_uses: Vec<u32>,
     locs: Vec<VLoc>,
+    sched_insts: Vec<Value>,
+    sched_ranges: Vec<(usize, usize)>,
 }
 
 /// Lowers `f` into bytecode and cold tables.
@@ -142,6 +155,8 @@ struct Lowerer<'a> {
     pred_count: Vec<u32>,
     /// Amount of tick hoisted out of each block into its unique predecessor.
     hoisted_tick: Vec<u32>,
+    /// `(word_pos, raw_op_id)` emitted since the last block/label boundary (for direct chaining).
+    block_ops: Vec<(usize, u16)>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -175,12 +190,14 @@ impl<'a> Lowerer<'a> {
             is_entry_block: vec![false; nb],
             pred_count: vec![0; nb],
             hoisted_tick: vec![0; nb],
+            block_ops: Vec::new(),
         }
     }
 
     fn run(&mut self) -> Lowered {
         self.compute_order();
         self.compute_needed_and_uses();
+        self.schedule_blocks();
         self.allocate_locs();
 
         // Mark entry blocks and count block predecessors.
@@ -206,7 +223,9 @@ impl<'a> Lowerer<'a> {
         for idx in start_idx..order.len() {
             let b = order[idx];
             let next_b = order.get(idx + 1).copied();
+            self.block_ops.clear();
             self.emit_block(b, next_b);
+            self.apply_chains();
         }
 
         // Emit cold exit stubs at the end of the region.
@@ -323,12 +342,46 @@ impl<'a> Lowerer<'a> {
     }
 
     fn bind_label(&mut self, id: usize) {
+        self.apply_chains();
         self.labels[id] = self.code.len();
     }
 
+    fn apply_chains(&mut self) {
+        if self.setup.chain2_map.is_empty() && self.setup.chain3_map.is_empty() {
+            self.block_ops.clear();
+            return;
+        }
+        let n = self.block_ops.len();
+        let mut i = 0;
+        while i + 1 < n {
+            let (pos0, op0) = self.block_ops[i];
+            let (_, op1) = self.block_ops[i + 1];
+            if i + 2 < n
+                && let Some(&enc3) = self.setup.chain3_map.get(&(op0, op1, self.block_ops[i + 2].1))
+            {
+                self.code[pos0] = (self.code[pos0] & !0xffff) | u64::from(enc3);
+                i += 3;
+                continue;
+            }
+            if let Some(&enc2) = self.setup.chain2_map.get(&(op0, op1)) {
+                self.code[pos0] = (self.code[pos0] & !0xffff) | u64::from(enc2);
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        self.block_ops.clear();
+    }
+
     fn push_op(&mut self, word: u64) {
-        self.code.push(word);
+        let raw_op = (word & 0xffff) as u16;
+        let enc_op = u64::from(self.setup.op_enc[raw_op as usize]);
+        let pos = self.code.len();
+        self.code.push((word & !0xffff) | enc_op);
         self.inst_count += 1;
+        if !self.setup.chain2_map.is_empty() || !self.setup.chain3_map.is_empty() {
+            self.block_ops.push((pos, raw_op));
+        }
     }
 
     /// Reverse postorder with cold (unseen) blocks placed at the end.
@@ -380,13 +433,14 @@ impl<'a> Lowerer<'a> {
     fn op_can_leave(&self, op: &IrOp) -> bool {
         match *op {
             IrOp::Load { known: Known::Fast, .. } | IrOp::Store { known: Known::Fast, .. } => false,
-            IrOp::Load { acc, .. } => {
+            IrOp::Load { acc, known, .. } => {
                 let s = &self.setup.setup.guest.spaces[acc.space.0 as usize];
-                !(s.open() || s.flat())
+                !(s.open() || s.flat() || (matches!(known, Known::Address | Known::Marked) && !s.guarded))
             }
-            IrOp::Store { acc, .. } => {
+            IrOp::Store { acc, known, .. } => {
                 let s = &self.setup.setup.guest.spaces[acc.space.0 as usize];
-                !(s.open() && s.protect.is_none())
+                !((known == Known::Marked && !s.guarded)
+                    || ((s.open() || s.flat() || (known == Known::Address && !s.guarded)) && s.protect.is_none()))
             }
             _ => op.exit().is_some(),
         }
@@ -680,6 +734,235 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn is_pure_movable(op: &IrOp) -> bool {
+        matches!(
+            op,
+            IrOp::Bin(..)
+                | IrOp::Un(..)
+                | IrOp::Cast(..)
+                | IrOp::Cmp(..)
+                | IrOp::Fma { .. }
+                | IrOp::Select(..)
+                | IrOp::Compute { .. }
+                | IrOp::VBin(..)
+                | IrOp::VUn(..)
+                | IrOp::VShift(..)
+                | IrOp::VFma { .. }
+                | IrOp::Splat(..)
+                | IrOp::Extract(..)
+                | IrOp::Insert(..)
+                | IrOp::Shuffle(..)
+                | IrOp::Lookup(..)
+        )
+    }
+
+    /// Linear-time intra-block adjacency scheduling: sinks single-use pure SSA ops immediately
+    /// before their sole consumer within each segment bounded by `Sync`/`Call`/`Poll`/`Tick`.
+    /// Never moves guest memory accesses (`Load`/`Store`/`Cas`), checks, guards, or barriers.
+    fn schedule_blocks(&mut self) {
+        let ni = self.f.insts.len();
+        let nb = self.f.blocks.len();
+        self.scratch.sched_insts.clear();
+        self.scratch.sched_insts.reserve(ni);
+        self.scratch.sched_ranges.clear();
+        self.scratch.sched_ranges.resize(nb, (0, 0));
+
+        // Per-value tag: low 30 bits = segment id, bit 30 = pulled into consumer, bit 31 = emitted.
+        const PULLED: u32 = 1 << 30;
+        const EMITTED: u32 = 1 << 31;
+        const SEG_MASK: u32 = (1 << 30) - 1;
+        let mut val_tag = vec![0u32; ni];
+        let mut cur_seg: u32 = 0;
+        let mut stack: Vec<(Value, bool)> = Vec::new();
+        let mut ops_buf: Vec<Value> = Vec::new();
+
+        let has_enter = matches!(self.f.blocks[0].term, Term::Enter(_));
+        for b in 0..nb {
+            let start_out = self.scratch.sched_insts.len();
+            let insts = &self.f.blocks[b].insts;
+            if (has_enter && b == 0) || insts.len() <= 2 {
+                self.scratch.sched_insts.extend_from_slice(insts);
+                self.scratch.sched_ranges[b] = (start_out, self.scratch.sched_insts.len());
+                continue;
+            }
+
+            // Determine whether a trailing `Branch(cond, ..)` pulls `cond` at the end of its segment
+            // (either the final segment, or the segment right before a trailing `Tick(n)`).
+            let (branch_cond, branch_seg_end) = match self.f.blocks[b].term {
+                Term::Branch(c, ..) => {
+                    let end = if matches!(self.f.inst(*insts.last().unwrap()).op, IrOp::Tick(_)) {
+                        insts.len() - 1
+                    } else {
+                        insts.len()
+                    };
+                    (Some(c), end)
+                }
+                _ => (None, usize::MAX),
+            };
+
+            let mut seg_start = 0usize;
+            while seg_start < insts.len() {
+                // Find next barrier (`Sync`, `Call`, `Poll`, `Tick`).
+                let mut seg_end = seg_start;
+                while seg_end < insts.len() {
+                    if matches!(
+                        self.f.inst(insts[seg_end]).op,
+                        IrOp::Sync { .. } | IrOp::Call { .. } | IrOp::Poll { .. } | IrOp::Tick(_)
+                    ) {
+                        break;
+                    }
+                    seg_end += 1;
+                }
+
+                let seg = &insts[seg_start..seg_end];
+                if seg.len() <= 1 {
+                    self.scratch.sched_insts.extend_from_slice(seg);
+                } else {
+                    cur_seg += 1;
+                    // Pass 1: tag movable single-use pure ops in this segment.
+                    for &v in seg {
+                        let idx = v.0 as usize;
+                        if self.scratch.needed[idx]
+                            && !self.scratch.cold_only[idx]
+                            && self.scratch.uses[idx] == 1
+                            && self.scratch.snap_or_edge_uses[idx] == 0
+                            && Self::is_pure_movable(&self.f.inst(v).op)
+                        {
+                            val_tag[idx] = cur_seg;
+                        }
+                    }
+                    // Pass 2: mark any tagged op whose consumer is also in this segment (or the branch terminator).
+                    for &u in seg {
+                        let uidx = u.0 as usize;
+                        if !self.scratch.needed[uidx] || self.scratch.cold_only[uidx] {
+                            continue;
+                        }
+                        Self::visit_operands(self.f, &self.f.inst(u).op, |a| {
+                            if (val_tag[a.0 as usize] & SEG_MASK) == cur_seg {
+                                val_tag[a.0 as usize] |= PULLED;
+                            }
+                        });
+                    }
+                    if seg_end == branch_seg_end
+                        && let Some(c) = branch_cond
+                        && (val_tag[c.0 as usize] & SEG_MASK) == cur_seg
+                    {
+                        val_tag[c.0 as usize] |= PULLED;
+                    }
+
+                    // Helper to iteratively emit a pulled subtree in post-order (operands first, then root).
+                    let emit_pulled = |root: Value,
+                                       f: &Function,
+                                       val_tag: &mut [u32],
+                                       out: &mut Vec<Value>,
+                                       stack: &mut Vec<(Value, bool)>,
+                                       ops_buf: &mut Vec<Value>| {
+                        let ridx = root.0 as usize;
+                        if (val_tag[ridx] & (PULLED | EMITTED)) != PULLED || (val_tag[ridx] & SEG_MASK) != cur_seg {
+                            return;
+                        }
+                        stack.push((root, false));
+                        while let Some((cur, ready)) = stack.pop() {
+                            let cidx = cur.0 as usize;
+                            if (val_tag[cidx] & EMITTED) != 0 {
+                                continue;
+                            }
+                            if ready {
+                                val_tag[cidx] |= EMITTED;
+                                out.push(cur);
+                                continue;
+                            }
+                            stack.push((cur, true));
+                            ops_buf.clear();
+                            Self::visit_operands(f, &f.inst(cur).op, |a| {
+                                let aidx = a.0 as usize;
+                                if (val_tag[aidx] & SEG_MASK) == cur_seg
+                                    && (val_tag[aidx] & (PULLED | EMITTED)) == PULLED
+                                {
+                                    ops_buf.push(a);
+                                }
+                            });
+                            // Push in reverse so operands are emitted in original left-to-right order!
+                            for &a in ops_buf.iter().rev() {
+                                stack.push((a, false));
+                            }
+                        }
+                    };
+
+                    // Pass 3: emit anchors in original order, pulling single-use pure operands right before each anchor.
+                    for &u in seg {
+                        let uidx = u.0 as usize;
+                        if (val_tag[uidx] & SEG_MASK) == cur_seg && (val_tag[uidx] & PULLED) != 0 {
+                            continue;
+                        }
+                        if self.scratch.needed[uidx] && !self.scratch.cold_only[uidx] {
+                            let mut pulled_ops: [Option<Value>; 4] = [None; 4];
+                            let mut np = 0usize;
+                            let mut extra_ops: Vec<Value> = Vec::new();
+                            Self::visit_operands(self.f, &self.f.inst(u).op, |a| {
+                                let aidx = a.0 as usize;
+                                if (val_tag[aidx] & SEG_MASK) == cur_seg
+                                    && (val_tag[aidx] & (PULLED | EMITTED)) == PULLED
+                                {
+                                    if np < 4 {
+                                        pulled_ops[np] = Some(a);
+                                        np += 1;
+                                    } else {
+                                        extra_ops.push(a);
+                                    }
+                                }
+                            });
+                            for a in pulled_ops.into_iter().take(np).flatten() {
+                                emit_pulled(
+                                    a,
+                                    self.f,
+                                    &mut val_tag,
+                                    &mut self.scratch.sched_insts,
+                                    &mut stack,
+                                    &mut ops_buf,
+                                );
+                            }
+                            for a in extra_ops {
+                                emit_pulled(
+                                    a,
+                                    self.f,
+                                    &mut val_tag,
+                                    &mut self.scratch.sched_insts,
+                                    &mut stack,
+                                    &mut ops_buf,
+                                );
+                            }
+                        }
+                        val_tag[uidx] |= EMITTED;
+                        self.scratch.sched_insts.push(u);
+                    }
+                    if seg_end == branch_seg_end
+                        && let Some(c) = branch_cond
+                    {
+                        emit_pulled(c, self.f, &mut val_tag, &mut self.scratch.sched_insts, &mut stack, &mut ops_buf);
+                    }
+                    // Safety net: preserve any instruction not emitted (e.g. unreachable cycle in malformed IR).
+                    for &v in seg {
+                        let vidx = v.0 as usize;
+                        if (val_tag[vidx] & EMITTED) == 0 {
+                            val_tag[vidx] |= EMITTED;
+                            self.scratch.sched_insts.push(v);
+                        }
+                    }
+                }
+
+                if seg_end < insts.len() {
+                    // Emit barrier in place.
+                    self.scratch.sched_insts.push(insts[seg_end]);
+                    seg_start = seg_end + 1;
+                } else {
+                    break;
+                }
+            }
+            self.scratch.sched_ranges[b] = (start_out, self.scratch.sched_insts.len());
+        }
+    }
+
     /// Loop-aware linear-scan virtual register slot allocation.
     fn allocate_locs(&mut self) {
         let ni = self.f.insts.len();
@@ -687,9 +970,11 @@ impl<'a> Lowerer<'a> {
         self.scratch.locs.clear();
         self.scratch.locs.resize(ni, VLoc::Dead);
 
-        // Check whether pinned registers are ever modified inside the function (by Sync or Call).
+        // Check whether pinned or shadowed registers are ever modified inside the function (by Sync or Call).
         let pin_regs = self.setup.tuning.pinned;
+        let shadow_count = self.setup.shadow_count as usize;
         let mut pin_modified_in_fn = [false; 2];
+        let mut shadow_mod_in_fn = vec![false; shadow_count];
         for data in &self.f.blocks {
             for &v in &data.insts {
                 match self.f.inst(v).op {
@@ -700,6 +985,9 @@ impl<'a> Lowerer<'a> {
                                     pin_modified_in_fn[i] = true;
                                 }
                             }
+                            if let Some(s) = self.setup.reg_shadow[r.0 as usize] {
+                                shadow_mod_in_fn[s as usize] = true;
+                            }
                         }
                     }
                     IrOp::Call { helper, exit, .. } => {
@@ -709,12 +997,18 @@ impl<'a> Lowerer<'a> {
                                     pin_modified_in_fn[i] = true;
                                 }
                             }
+                            if let Some(s) = self.setup.reg_shadow[r.0 as usize] {
+                                shadow_mod_in_fn[s as usize] = true;
+                            }
                         }
                         for &(r, _) in self.f.snap(exit).1 {
                             for i in 0..2 {
                                 if pin_regs[i] == Some(r) {
                                     pin_modified_in_fn[i] = true;
                                 }
+                            }
+                            if let Some(s) = self.setup.reg_shadow[r.0 as usize] {
+                                shadow_mod_in_fn[s as usize] = true;
                             }
                         }
                     }
@@ -736,6 +1030,8 @@ impl<'a> Lowerer<'a> {
         for &b in &self.scratch.order {
             blk_start[b] = pt;
             let data = &self.f.blocks[b];
+            let (rs, re) = self.scratch.sched_ranges[b];
+            let b_insts = &self.scratch.sched_insts[rs..re];
             for &p in &data.params {
                 val_blk[p.0 as usize] = b;
                 if self.scratch.needed[p.0 as usize] {
@@ -745,7 +1041,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
             pt += 1;
-            for (k, &v) in data.insts.iter().enumerate() {
+            for (k, &v) in b_insts.iter().enumerate() {
                 val_blk[v.0 as usize] = b;
                 if self.scratch.needed[v.0 as usize] && !self.scratch.cold_only[v.0 as usize] {
                     def_pt[v.0 as usize] = pt;
@@ -755,41 +1051,72 @@ impl<'a> Lowerer<'a> {
                 pt += 1;
             }
             blk_end[b] = pt;
-            blk_len[b] = (data.insts.len() + 1) as u32;
+            blk_len[b] = (b_insts.len() + 1) as u32;
             pt += 1;
         }
 
         let mut pin_use_safe = vec![true; ni]; // whether a Get(pin) is only used before any pin modification
+        let mut shadow_use_safe = vec![true; ni]; // whether a Get(shadow) is only used before any shadow modification
 
-        // Track last point in each block before pin0/pin1 is modified.
+        // Track earliest point in each block (for non-exact fallback) AND exact `(block, k)` mod points.
         let mut first_pin_mod = vec![[usize::MAX; 2]; nb];
+        let mut first_shadow_mod: Vec<Vec<(u8, usize)>> = vec![Vec::new(); nb];
+        let mut pin_mod_pts: [Vec<(u32, u32)>; 2] = [Vec::new(), Vec::new()];
+        let mut shadow_mod_pts: Vec<Vec<(u32, u32)>> = vec![Vec::new(); shadow_count];
+        let record_shadow_mod = |list: &mut Vec<(u8, usize)>, s: u8, pt: usize| {
+            if !list.iter().any(|&(slot, _)| slot == s) {
+                list.push((s, pt));
+            }
+        };
         for &b in &self.scratch.order {
-            let data = &self.f.blocks[b];
-            for (k, &v) in data.insts.iter().enumerate() {
+            let (rs, re) = self.scratch.sched_ranges[b];
+            for (k, &v) in self.scratch.sched_insts[rs..re].iter().enumerate() {
                 let inst_pt = blk_start[b] + 1 + k;
+                let inst_k = (k + 1) as u32;
                 match self.f.inst(v).op {
                     IrOp::Sync { exit } => {
                         for &(r, _) in self.f.snap(exit).1 {
                             for i in 0..2 {
-                                if pin_regs[i] == Some(r) && first_pin_mod[b][i] == usize::MAX {
-                                    first_pin_mod[b][i] = inst_pt;
+                                if pin_regs[i] == Some(r) {
+                                    if first_pin_mod[b][i] == usize::MAX {
+                                        first_pin_mod[b][i] = inst_pt;
+                                    }
+                                    pin_mod_pts[i].push((b as u32, inst_k));
                                 }
+                            }
+                            if let Some(s) = self.setup.reg_shadow[r.0 as usize] {
+                                record_shadow_mod(&mut first_shadow_mod[b], s, inst_pt);
+                                shadow_mod_pts[s as usize].push((b as u32, inst_k));
                             }
                         }
                     }
                     IrOp::Call { helper, exit, .. } => {
                         for &r in &self.setup.setup.guest.helpers[helper.0 as usize].writes {
                             for i in 0..2 {
-                                if pin_regs[i] == Some(r) && first_pin_mod[b][i] == usize::MAX {
-                                    first_pin_mod[b][i] = inst_pt;
+                                if pin_regs[i] == Some(r) {
+                                    if first_pin_mod[b][i] == usize::MAX {
+                                        first_pin_mod[b][i] = inst_pt;
+                                    }
+                                    pin_mod_pts[i].push((b as u32, inst_k));
                                 }
+                            }
+                            if let Some(s) = self.setup.reg_shadow[r.0 as usize] {
+                                record_shadow_mod(&mut first_shadow_mod[b], s, inst_pt);
+                                shadow_mod_pts[s as usize].push((b as u32, inst_k));
                             }
                         }
                         for &(r, _) in self.f.snap(exit).1 {
                             for i in 0..2 {
-                                if pin_regs[i] == Some(r) && first_pin_mod[b][i] == usize::MAX {
-                                    first_pin_mod[b][i] = inst_pt;
+                                if pin_regs[i] == Some(r) {
+                                    if first_pin_mod[b][i] == usize::MAX {
+                                        first_pin_mod[b][i] = inst_pt;
+                                    }
+                                    pin_mod_pts[i].push((b as u32, inst_k));
                                 }
+                            }
+                            if let Some(s) = self.setup.reg_shadow[r.0 as usize] {
+                                record_shadow_mod(&mut first_shadow_mod[b], s, inst_pt);
+                                shadow_mod_pts[s as usize].push((b as u32, inst_k));
                             }
                         }
                     }
@@ -833,12 +1160,21 @@ impl<'a> Lowerer<'a> {
                         pin_use_safe[idx] = false;
                     }
                 }
+                if let Some(s) = self.setup.reg_shadow[r.0 as usize]
+                    && shadow_mod_in_fn[s as usize]
+                {
+                    let fmod = first_shadow_mod[use_b].iter().find(|&&(sl, _)| sl == s).map_or(usize::MAX, |&(_, p)| p);
+                    if use_b != val_blk[idx] || use_pt > fmod {
+                        shadow_use_safe[idx] = false;
+                    }
+                }
             }
         };
 
         for &b in &self.scratch.order {
             let data = &self.f.blocks[b];
-            for (k, &v) in data.insts.iter().enumerate() {
+            let (rs, re) = self.scratch.sched_ranges[b];
+            for (k, &v) in self.scratch.sched_insts[rs..re].iter().enumerate() {
                 if !self.scratch.needed[v.0 as usize] || self.scratch.cold_only[v.0 as usize] {
                     continue;
                 }
@@ -1037,7 +1373,8 @@ impl<'a> Lowerer<'a> {
         // Identify ZExt and safe Trunc(I64->I32) aliases.
         let mut zext_root: Vec<usize> = (0..ni).collect();
         for &b in &self.scratch.order {
-            for &v in &self.f.blocks[b].insts {
+            let (rs, re) = self.scratch.sched_ranges[b];
+            for &v in &self.scratch.sched_insts[rs..re] {
                 let idx = v.0 as usize;
                 if !self.scratch.needed[idx] || self.scratch.cold_only[idx] {
                     continue;
@@ -1063,10 +1400,11 @@ impl<'a> Lowerer<'a> {
                 };
                 if let Some(a) = alias_src {
                     let root = zext_root[a.0 as usize];
-                    let root_is_mod_pin = matches!(self.f.inst(Value(root as u32)).op, IrOp::Get(r)
+                    let root_is_mod_reg = matches!(self.f.inst(Value(root as u32)).op, IrOp::Get(r)
                         if (pin_regs[0] == Some(r) && pin_modified_in_fn[0])
-                        || (pin_regs[1] == Some(r) && pin_modified_in_fn[1]));
-                    if !root_is_mod_pin {
+                        || (pin_regs[1] == Some(r) && pin_modified_in_fn[1])
+                        || self.setup.reg_shadow[r.0 as usize].is_some_and(|s| shadow_mod_in_fn[s as usize]));
+                    if !root_is_mod_reg {
                         zext_root[idx] = root;
                     }
                 }
@@ -1122,7 +1460,8 @@ impl<'a> Lowerer<'a> {
                     };
                     ranges[idx].push((b as u32, 0, hi));
                 }
-                for &v in &data.insts {
+                let (rs, re) = self.scratch.sched_ranges[b];
+                for &v in &self.scratch.sched_insts[rs..re] {
                     let idx = v.0 as usize;
                     if !self.scratch.needed[idx] || self.scratch.cold_only[idx] {
                         continue;
@@ -1161,11 +1500,14 @@ impl<'a> Lowerer<'a> {
             }
         }
         // Extend each ZExt/Trunc root's flat live range to cover all its aliases!
+        let mut has_alias = vec![false; ni];
         for idx in 0..ni {
             let root = zext_root[idx];
             if root != idx && def_pt[idx] != usize::MAX {
                 last_use[root] = last_use[root].max(last_use[idx]);
                 pin_use_safe[root] &= pin_use_safe[idx];
+                shadow_use_safe[root] &= shadow_use_safe[idx];
+                has_alias[root] = true;
             }
         }
 
@@ -1196,7 +1538,157 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        // Pre-classify constants and pinned registers.
+        // Refine `pin_use_safe` and `shadow_use_safe` using exact live ranges so cross-block `Get(r)`
+        // stays directly in `pin`/`vregs[s]` whenever no `Sync`/`Call` modifies `r` along its live range!
+        if use_exact_liveness {
+            let has_enter = matches!(self.f.blocks[0].term, Term::Enter(_));
+            let range_clobbered = |r: &[(u32, u32, u32)], mods: &[(u32, u32)]| -> bool {
+                mods.iter().any(|&(mb, mk)| r.iter().any(|&(rb, lo, hi)| rb == mb && lo < mk && hi > mk))
+            };
+            for &b in &self.scratch.order {
+                if has_enter && b == 0 {
+                    continue;
+                }
+                let (rs, re) = self.scratch.sched_ranges[b];
+                for &v in &self.scratch.sched_insts[rs..re] {
+                    let idx = v.0 as usize;
+                    if !self.scratch.needed[idx] || self.scratch.cold_only[idx] || zext_root[idx] != idx {
+                        continue;
+                    }
+                    if let IrOp::Get(r) = self.f.inst(v).op {
+                        for i in 0..2 {
+                            if pin_regs[i] == Some(r) && !pin_use_safe[idx] {
+                                pin_use_safe[idx] = !range_clobbered(&ranges[idx], &pin_mod_pts[i]);
+                            }
+                        }
+                        if let Some(s) = self.setup.reg_shadow[r.0 as usize]
+                            && !shadow_use_safe[idx]
+                        {
+                            shadow_use_safe[idx] = !range_clobbered(&ranges[idx], &shadow_mod_pts[s as usize]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pre-classify constants, pinned registers, and direct shadowed guest registers.
+        let mut shadow_gets: Vec<Vec<usize>> = vec![Vec::new(); shadow_count];
+        for &b in &self.scratch.order {
+            let (rs, re) = self.scratch.sched_ranges[b];
+            for &v in &self.scratch.sched_insts[rs..re] {
+                let idx = v.0 as usize;
+                if !self.scratch.needed[idx] || self.scratch.cold_only[idx] {
+                    continue;
+                }
+                let root = zext_root[idx];
+                if let IrOp::Get(r) = self.f.inst(Value(root as u32)).op
+                    && let Some(s) = self.setup.reg_shadow[r.0 as usize]
+                    && shadow_use_safe[root]
+                {
+                    if root == idx {
+                        self.scratch.locs[idx] = VLoc::VReg(s);
+                    }
+                    shadow_gets[s as usize].push(idx);
+                }
+            }
+        }
+
+        // Direct write-back coalescing: if a value `v` in block `b` is written to a shadowed guest register
+        // `r` (slot `s`) at `Leave` or any `Sync`, with no intervening `Sync`/`Call`, no intervening exit
+        // snapshot that disagrees with `(r, v)`, and no overlapping read of old `r`, allocate `v` directly
+        // into `VLoc::VReg(s)` so `Sync`/`Leave` emits ZERO copy ops!
+        let mut coalesced_shadow = vec![false; ni];
+        if use_exact_liveness && shadow_count > 0 {
+            let guest = &self.setup.setup.guest;
+            let mut sync_points: Vec<(u32, usize, Snap, u32)> = Vec::new();
+            let mut exit_points: Vec<(u32, Snap)> = Vec::new();
+            for &b in &self.scratch.order {
+                if b == 0 && matches!(self.f.blocks[0].term, Term::Enter(_)) {
+                    continue;
+                }
+                let data = &self.f.blocks[b];
+                let (rs, re) = self.scratch.sched_ranges[b];
+                sync_points.clear();
+                exit_points.clear();
+                let mut last_hard_barrier_k = 0u32;
+                for (k, &v) in self.scratch.sched_insts[rs..re].iter().enumerate() {
+                    let inst_k = (k + 1) as u32;
+                    if !self.scratch.needed[v.0 as usize] || self.scratch.cold_only[v.0 as usize] {
+                        continue;
+                    }
+                    let op = &self.f.inst(v).op;
+                    if let IrOp::Sync { exit } = *op {
+                        sync_points.push((inst_k, blk_start[b] + 1 + k, exit, last_hard_barrier_k));
+                        last_hard_barrier_k = inst_k;
+                    } else if matches!(op, IrOp::Call { .. }) {
+                        last_hard_barrier_k = inst_k;
+                    } else if self.op_can_leave(op)
+                        && let Some(es) = op.exit()
+                    {
+                        exit_points.push((inst_k, es));
+                    }
+                }
+                if let Term::Leave(_, snap) = data.term {
+                    sync_points.push((blk_len[b], blk_end[b], snap, last_hard_barrier_k));
+                }
+                for &(sync_k, sync_pt, snap, barrier_k) in &sync_points {
+                    let mut claimed_slot = vec![false; shadow_count];
+                    for &(r, v) in self.f.snap(snap).1 {
+                        let Some(s) = self.setup.reg_shadow[r.0 as usize] else { continue };
+                        let idx = v.0 as usize;
+                        if claimed_slot[s as usize]
+                            || coalesced_shadow[idx]
+                            || !self.scratch.needed[idx]
+                            || self.scratch.cold_only[idx]
+                            || val_blk[idx] != b
+                            || def_k[idx] <= barrier_k
+                            || def_k[idx] >= sync_k
+                            || zext_root[idx] != idx
+                            || has_alias[idx]
+                            || last_use[idx] > sync_pt
+                        {
+                            continue;
+                        }
+                        if (live_out[b * words + (idx >> 6)] & (1u64 << (idx & 63))) != 0 {
+                            continue;
+                        }
+                        let inst = self.f.inst(v);
+                        if inst.ty != Some(guest.regs[r.0 as usize].ty)
+                            || matches!(
+                                inst.op,
+                                IrOp::Param | IrOp::Const(_) | IrOp::Assumed(_) | IrOp::Vector(_) | IrOp::Get(_)
+                            )
+                            || (self.op_can_leave(&inst.op) && !matches!(inst.op, IrOp::Load { .. }))
+                        {
+                            continue;
+                        }
+                        // An intervening exit (`Poll`/`Check`/`Guard`/`Load`/`Store`) is only a barrier for `(r, v)`
+                        // if its snapshot does NOT already map `r` to `v`.
+                        let blocked_by_exit = exit_points.iter().any(|&(ek, es)| {
+                            ek > def_k[idx]
+                                && ek < sync_k
+                                && !self.f.snap(es).1.iter().any(|&(sr, sv)| sr == r && sv == v)
+                        });
+                        if blocked_by_exit {
+                            continue;
+                        }
+                        // Verify no shadowed `Get(r)` before `sync_k` is live strictly after `def_k[idx]`.
+                        let old_r_alive = shadow_gets[s as usize].iter().any(|&g| {
+                            ranges[zext_root[g]]
+                                .iter()
+                                .any(|&(rb, lo, hi)| rb == b as u32 && lo < sync_k && hi > def_k[idx])
+                        });
+                        if old_r_alive {
+                            continue;
+                        }
+                        self.scratch.locs[idx] = VLoc::VReg(s);
+                        coalesced_shadow[idx] = true;
+                        claimed_slot[s as usize] = true;
+                    }
+                }
+            }
+        }
+
         let mut to_alloc_scalar = Vec::new();
         let mut to_alloc_vec = Vec::new();
         for &b in &self.scratch.order {
@@ -1211,7 +1703,8 @@ impl<'a> Lowerer<'a> {
                     to_alloc_scalar.push(p.0 as usize);
                 }
             }
-            for &v in &data.insts {
+            let (rs, re) = self.scratch.sched_ranges[b];
+            for &v in &self.scratch.sched_insts[rs..re] {
                 let idx = v.0 as usize;
                 if !self.scratch.needed[idx] {
                     continue;
@@ -1220,7 +1713,10 @@ impl<'a> Lowerer<'a> {
                     self.scratch.locs[idx] = VLoc::ColdOnly;
                     continue;
                 }
-                if zext_root[idx] != idx {
+                if zext_root[idx] != idx || coalesced_shadow[idx] {
+                    continue;
+                }
+                if matches!(self.scratch.locs[idx], VLoc::VReg(_)) {
                     continue;
                 }
                 let inst = self.f.inst(v);
@@ -1279,8 +1775,9 @@ impl<'a> Lowerer<'a> {
             false
         };
 
+        let temp_lo = self.setup.shadow_count;
         let mut active_in_slot: Vec<Vec<usize>> = vec![Vec::new(); MAX_SCALAR_SLOTS];
-        let mut free_scalar: Vec<u8> = (0..MAX_SCALAR_SLOTS as u8).rev().collect();
+        let mut free_scalar: Vec<u8> = (temp_lo..MAX_SCALAR_SLOTS as u8).rev().collect();
         let mut active_scalar: Vec<(usize, u8, usize)> = Vec::new(); // (last_use, slot, val_idx)
         for v in to_alloc_scalar {
             let start = def_pt[v];
@@ -1301,9 +1798,9 @@ impl<'a> Lowerer<'a> {
                     i += 1;
                 }
             }
-            // Prefer phi-coalesced slot: either completely free OR non-interfering in a lifetime hole!
+            // Prefer phi-coalesced temp slot: either completely free OR non-interfering in a lifetime hole!
             let hinted = phi_hint[v].and_then(|h| match self.scratch.locs[h] {
-                VLoc::VReg(s) => {
+                VLoc::VReg(s) if s >= temp_lo => {
                     if let Some(pos) = free_scalar.iter().position(|&f| f == s) {
                         Some(free_scalar.swap_remove(pos))
                     } else if use_exact_liveness
@@ -1320,12 +1817,12 @@ impl<'a> Lowerer<'a> {
                 if let Some(s) = free_scalar.pop() {
                     s
                 } else if use_exact_liveness {
-                    // Fall back to any slot with a non-interfering lifetime hole.
-                    (0..MAX_SCALAR_SLOTS)
+                    // Fall back to any temp slot with a non-interfering lifetime hole.
+                    (temp_lo as usize..MAX_SCALAR_SLOTS)
                         .find(|&s| !active_in_slot[s].iter().any(|&u| interferes(&ranges[u], &ranges[v])))
-                        .expect("region exceeded 250 simultaneously live scalar values") as u8
+                        .expect("region exceeded available live scalar temp slots") as u8
                 } else {
-                    panic!("region exceeded 250 simultaneously live scalar values");
+                    panic!("region exceeded available live scalar temp slots");
                 }
             });
             self.scratch.locs[v] = VLoc::VReg(slot);
@@ -1639,6 +2136,16 @@ impl<'a> Lowerer<'a> {
         self.scratch.uses[v.0 as usize] == 1 && self.scratch.snap_or_edge_uses[v.0 as usize] == 0
     }
 
+    /// True if `v` is a `Get(r)` that reads directly from `pin0`/`pin1` or a shadowed `vregs` slot (0 instructions).
+    fn is_elided_get(&self, v: Value) -> bool {
+        if let IrOp::Get(r) = self.f.inst(v).op {
+            matches!(self.scratch.locs[v.0 as usize], VLoc::Pin0 | VLoc::Pin1)
+                || self.setup.reg_shadow[r.0 as usize].is_some_and(|s| self.scratch.locs[v.0 as usize] == VLoc::VReg(s))
+        } else {
+            false
+        }
+    }
+
     fn emit_block(&mut self, b: usize, next_b: Option<usize>) {
         // Entry blocks need the 8-byte `setup_ptr` header right before their first instruction!
         if self.is_entry_block[b] {
@@ -1668,7 +2175,8 @@ impl<'a> Lowerer<'a> {
             self.code.push(note.byte as u64);
         }
 
-        let insts = &self.f.blocks[b].insts;
+        let (rs, re) = self.scratch.sched_ranges[b];
+        let insts = self.scratch.sched_insts[rs..re].to_vec();
         let term = &self.f.blocks[b].term;
 
         // Check if we can fold trailing `Tick(n)` into the terminator or a trailing `Poll`.
@@ -1742,6 +2250,7 @@ impl<'a> Lowerer<'a> {
                     if !self.scratch.needed[pv.0 as usize]
                         || self.scratch.cold_only[pv.0 as usize]
                         || self.scratch.elided_cast[pv.0 as usize]
+                        || self.is_elided_get(pv)
                         || matches!(self.f.inst(pv).op, IrOp::Const(_) | IrOp::Assumed(_))
                     {
                         scan -= 1;
@@ -1750,33 +2259,47 @@ impl<'a> Lowerer<'a> {
                     if self.can_fuse_pre_cmp(pv, *cond, pending_tick) {
                         fused_pre_cmp = Some(pv);
                         end_idx = scan - 1;
-                        // Also check if `pv` is And32(or_v, u8_mask) preceded by single-use `or_v = Or32(x, y)`!
+                        // Also check if `pv` is And32(or_v, u8_mask) preceded by single-use `or_v = Or32(x, y)`
+                        // OR And32(get_v, u32_mask) preceded by single-use `get_v = Get32(r)`!
                         if let IrOp::Bin(Bin::And, ax, am) = self.f.inst(pv).op {
                             let (and_lhs, mask_k) = if let Some(k) = self.const_val(am) {
                                 (ax, k)
                             } else {
                                 (am, self.const_val(ax).unwrap())
                             };
-                            if u8::try_from(mask_k as u32).is_ok() && self.is_single_use(and_lhs) {
+                            if self.is_single_use(and_lhs) {
                                 let mut scan2 = end_idx;
                                 while scan2 > 0 {
                                     let ov = insts[scan2 - 1];
                                     if !self.scratch.needed[ov.0 as usize]
                                         || self.scratch.cold_only[ov.0 as usize]
                                         || self.scratch.elided_cast[ov.0 as usize]
+                                        || self.is_elided_get(ov)
                                         || matches!(self.f.inst(ov).op, IrOp::Const(_) | IrOp::Assumed(_))
                                     {
                                         scan2 -= 1;
                                         continue;
                                     }
-                                    if ov == and_lhs
-                                        && self.f.inst(ov).ty == Some(Type::I32)
-                                        && let IrOp::Bin(Bin::Or, ox, oy) = self.f.inst(ov).op
-                                        && matches!(self.scratch.locs[ox.0 as usize], VLoc::VReg(_))
-                                        && matches!(self.scratch.locs[oy.0 as usize], VLoc::VReg(_))
-                                    {
-                                        fused_pre_or = Some(ov);
-                                        end_idx = scan2 - 1;
+                                    if ov == and_lhs {
+                                        if u8::try_from(mask_k as u32).is_ok()
+                                            && self.f.inst(ov).ty == Some(Type::I32)
+                                            && let IrOp::Bin(Bin::Or, ox, oy) = self.f.inst(ov).op
+                                            && matches!(self.scratch.locs[ox.0 as usize], VLoc::VReg(_))
+                                            && matches!(self.scratch.locs[oy.0 as usize], VLoc::VReg(_))
+                                        {
+                                            fused_pre_or = Some(ov);
+                                            end_idx = scan2 - 1;
+                                        } else if pending_tick == 0
+                                            && let IrOp::Get(r) = self.f.inst(ov).op
+                                            && self.setup.reg_shadow[r.0 as usize].is_none()
+                                            && self.setup.tuning.pinned[0] != Some(r)
+                                            && self.setup.tuning.pinned[1] != Some(r)
+                                            && self.setup.setup.guest.regs[r.0 as usize].ty == Type::I32
+                                            && self.setup.setup.guest.regs[r.0 as usize].offset <= u16::MAX as u32
+                                        {
+                                            fused_pre_or = Some(ov);
+                                            end_idx = scan2 - 1;
+                                        }
                                     }
                                     break;
                                 }
@@ -1784,9 +2307,57 @@ impl<'a> Lowerer<'a> {
                         }
                         if fused_pre_or.is_none() && pending_tick > 0 {
                             // FusedAnd32ViCmp{Eq,Ne}0Br does not carry a tick; undo pre_cmp match.
-                            fused_pre_cmp = None;
-                            end_idx = scan;
+                            if matches!(self.f.inst(pv).op, IrOp::Bin(Bin::And, ..)) {
+                                fused_pre_cmp = None;
+                                end_idx = scan;
+                            }
                         }
+                        // If `pv` is And32 without fused_pre_or, verify mask fits u16 and operand is in a VReg!
+                        if fused_pre_or.is_none()
+                            && let IrOp::Bin(Bin::And, ax, am) = self.f.inst(pv).op
+                        {
+                            let (and_lhs, mask_k) = if let Some(k) = self.const_val(am) {
+                                (ax, k)
+                            } else {
+                                (am, self.const_val(ax).unwrap())
+                            };
+                            if u16::try_from(mask_k as u32).is_err()
+                                || !matches!(self.scratch.locs[and_lhs.0 as usize], VLoc::VReg(_))
+                            {
+                                fused_pre_cmp = None;
+                                end_idx = scan;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Check if the last emitted op is Sync right before a non-fallthrough Jump with 0 edge moves & 0 tick.
+        let mut fused_sync_jmp: Option<Snap> = None;
+        if fused_poll_snap.is_none()
+            && fused_cmp_val.is_none()
+            && pending_tick == 0
+            && let Term::Jump(edge) = term
+            && self.needed_edge_moves(edge).is_empty()
+        {
+            let to = edge.to.0 as usize;
+            let can_fall = next_b == Some(to) && !self.is_entry_block[to];
+            if !can_fall {
+                for scan in (0..end_idx).rev() {
+                    let sv = insts[scan];
+                    if !self.scratch.needed[sv.0 as usize]
+                        || self.scratch.cold_only[sv.0 as usize]
+                        || self.scratch.elided_cast[sv.0 as usize]
+                        || self.is_elided_get(sv)
+                        || matches!(self.f.inst(sv).op, IrOp::Const(_) | IrOp::Assumed(_) | IrOp::Vector(_))
+                    {
+                        continue;
+                    }
+                    if let IrOp::Sync { exit } = self.f.inst(sv).op {
+                        fused_sync_jmp = Some(exit);
+                        end_idx = scan;
                     }
                     break;
                 }
@@ -1800,6 +2371,7 @@ impl<'a> Lowerer<'a> {
             if !self.scratch.needed[v.0 as usize]
                 || self.scratch.cold_only[v.0 as usize]
                 || self.scratch.elided_cast[v.0 as usize]
+                || self.is_elided_get(v)
             {
                 i += 1;
                 continue;
@@ -1819,10 +2391,10 @@ impl<'a> Lowerer<'a> {
             }
             // Check if `v` is single-use and its sole consumer is the very next emitted op reading `acc_i` / `acc_f`,
             // while never blocking a 2-op/3-op builtin fusion on that next op!
-            let next_idx = self.next_emitted(insts, i + 1).filter(|&ni| ni < end_idx);
+            let next_idx = self.next_emitted(&insts, i + 1).filter(|&ni| ni < end_idx);
             let next_v = next_idx.map(|ni| insts[ni]);
             let next_can_fuse = next_idx.is_some_and(|ni| {
-                self.next_emitted(insts, ni + 1)
+                self.next_emitted(&insts, ni + 1)
                     .is_some_and(|n2| n2 < end_idx && self.would_fuse_pair(insts[ni], insts[n2]))
             });
             let to_acc_i = self.setup.custom_ops.is_empty()
@@ -1835,6 +2407,42 @@ impl<'a> Lowerer<'a> {
             self.emit_inst_acc(v, to_acc_i, to_acc_f);
             self.acc_only_pending = to_acc_i || to_acc_f;
             i += 1;
+        }
+
+        // Emit fused sync + jump (folds trailing MovVToP{0,1}, Put32_2, Mov1, or Mov2 into Jmp!).
+        if let Some(sync_snap) = fused_sync_jmp {
+            let Term::Jump(edge) = term else { unreachable!() };
+            let to = edge.to.0 as usize;
+            match self.emit_sync_deferred(sync_snap, true, true, false, true) {
+                DeferredSync::Pin(pidx, slot) => {
+                    let op = if pidx == 0 { Op::MovVToP0Jmp } else { Op::MovVToP1Jmp };
+                    let at = self.code.len();
+                    self.push_op(enc(op, 0, slot, 0));
+                    self.fixups.push(Fixup::Imm32(at, Target::Block(to)));
+                }
+                DeferredSync::Put32_2(s0, o0, s1, o1) => {
+                    self.push_op(enc_lohi(Op::Put32_2Jmp, s0, s1, o0, o1));
+                    let w2 = self.code.len();
+                    self.code.push(0);
+                    self.fixups.push(Fixup::Lower32(w2, Target::Block(to)));
+                }
+                DeferredSync::Mov1(d0, s0) => {
+                    let at = self.code.len();
+                    self.push_op(enc_abcd(Op::MovVToVJmp, d0, s0, 0, 0, 0));
+                    self.fixups.push(Fixup::Hi16(at, Target::Block(to)));
+                }
+                DeferredSync::Mov2(d0, s0, d1, s1) => {
+                    let at = self.code.len();
+                    self.push_op(enc_abcd(Op::Mov2VvJmp, d0, s0, d1, s1, 0));
+                    self.fixups.push(Fixup::Hi16(at, Target::Block(to)));
+                }
+                _ => {
+                    let at = self.code.len();
+                    self.push_op(enc(Op::Jmp, 0, 0, 0));
+                    self.fixups.push(Fixup::Imm32(at, Target::Block(to)));
+                }
+            }
+            return;
         }
 
         // Emit fused poll + jump, or fused (pre+)cmp + branch, or standard terminator.
@@ -1877,17 +2485,16 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         for (idx, custom) in self.setup.custom_ops.iter().enumerate() {
-            let op_id = BASE_OP_COUNT + idx as u16;
+            let enc_id = self.setup.op_enc[BASE_OP_COUNT as usize + idx];
             let matcher = &custom.matcher;
             let mut vreg_of = |v: Value| match self.scratch.locs[v.0 as usize] {
                 VLoc::VReg(s) => Some(s),
                 _ => None,
             };
             let mut const_of = |v: Value| self.const_val(v);
-            if let Some((consumed, words)) = matcher(self.f, slice, op_id, &mut vreg_of, &mut const_of) {
-                for w in words {
-                    self.push_op(w);
-                }
+            if let Some((consumed, words)) = matcher(self.f, slice, enc_id, &mut vreg_of, &mut const_of) {
+                self.code.extend_from_slice(&words);
+                self.inst_count += 1;
                 self.live_acc_i = None;
                 self.live_acc_f = None;
                 return Some(consumed);
@@ -1906,7 +2513,8 @@ impl<'a> Lowerer<'a> {
         {
             return 0;
         }
-        let insts = &self.f.blocks[b].insts;
+        let (rs, re) = self.scratch.sched_ranges[b];
+        let insts = &self.scratch.sched_insts[rs..re];
         let Some(&last) = insts.last() else { return 0 };
         let IrOp::Tick(n) = self.f.inst(last).op else { return 0 };
         if n == 0 || n > 255 {
@@ -1955,13 +2563,53 @@ impl<'a> Lowerer<'a> {
         Some((tick as u8, snap, edge.to.0 as usize))
     }
 
-    /// Checks whether `pre_v` (an `Add32`/`Sub32` or `And32`) can fuse into `cmp_v + Branch`.
+    /// Checks whether `pre_v` (an `Add32`/`Sub32`, `And32`, `SExt(32->64)`, or `Get32`) can fuse into `cmp_v + Branch`.
     fn can_fuse_pre_cmp(&self, pre_v: Value, cmp_v: Value, pending_tick: u32) -> bool {
         let IrOp::Cmp(cmp_op, ca, cb) = self.f.inst(cmp_v).op else { return false };
-        if self.f.inst(pre_v).ty != Some(Type::I32) || self.f.inst(ca).ty != Some(Type::I32) {
+        if self.f.inst(ca).ty != Some(Type::I32) {
+            return false;
+        }
+        // SExt(I32 -> I64, x) + Cmp32(Eq/Ne, x, imm16) + Branch
+        if pending_tick == 0
+            && self.f.inst(pre_v).ty == Some(Type::I64)
+            && matches!(cmp_op, Cmp::Eq | Cmp::Ne)
+            && let IrOp::Cast(Cast::SExt, x) = self.f.inst(pre_v).op
+            && self.f.inst(x).ty == Some(Type::I32)
+            && matches!(self.scratch.locs[pre_v.0 as usize], VLoc::VReg(_))
+            && matches!(self.scratch.locs[x.0 as usize], VLoc::VReg(_))
+        {
+            let imm = if ca == x {
+                self.const_val(cb)
+            } else if cb == x {
+                self.const_val(ca)
+            } else {
+                None
+            };
+            return imm.is_some_and(|k| i16::try_from(k as u32 as i32).is_ok());
+        }
+        if self.f.inst(pre_v).ty != Some(Type::I32) {
             return false;
         }
         match self.f.inst(pre_v).op {
+            IrOp::Get(r) => {
+                if pending_tick != 0 || !matches!(cmp_op, Cmp::Eq | Cmp::Ne) {
+                    return false;
+                }
+                if self.setup.reg_shadow[r.0 as usize].is_some()
+                    || self.setup.tuning.pinned[0] == Some(r)
+                    || self.setup.tuning.pinned[1] == Some(r)
+                {
+                    return false;
+                }
+                let reg = &self.setup.setup.guest.regs[r.0 as usize];
+                if reg.ty != Type::I32 || reg.offset > u16::MAX as u32 {
+                    return false;
+                }
+                if !self.is_single_use(pre_v) && !matches!(self.scratch.locs[pre_v.0 as usize], VLoc::VReg(_)) {
+                    return false;
+                }
+                (ca == pre_v && self.const_val(cb).is_some()) || (cb == pre_v && self.const_val(ca).is_some())
+            }
             IrOp::Bin(Bin::And, x, m) => {
                 if !self.is_single_use(pre_v) || !matches!(cmp_op, Cmp::Eq | Cmp::Ne) {
                     return false;
@@ -1974,8 +2622,20 @@ impl<'a> Lowerer<'a> {
                 let mask = self.const_val(m).or_else(|| self.const_val(x));
                 let val_v = if self.const_val(m).is_some() { x } else { m };
                 if pending_tick == 0 {
-                    mask.is_some_and(|k| u16::try_from(k as u32).is_ok())
+                    if mask.is_some_and(|k| u16::try_from(k as u32).is_ok())
                         && matches!(self.scratch.locs[val_v.0 as usize], VLoc::VReg(_))
+                    {
+                        return true;
+                    }
+                    // Also allow arbitrary 32-bit mask when fused with preceding single-use non-pinned non-shadowed Get32!
+                    mask.is_some()
+                        && self.is_single_use(val_v)
+                        && matches!(self.f.inst(val_v).op, IrOp::Get(r)
+                            if self.setup.reg_shadow[r.0 as usize].is_none()
+                            && self.setup.tuning.pinned[0] != Some(r)
+                            && self.setup.tuning.pinned[1] != Some(r)
+                            && self.setup.setup.guest.regs[r.0 as usize].ty == Type::I32
+                            && self.setup.setup.guest.regs[r.0 as usize].offset <= u16::MAX as u32)
                 } else {
                     // Non-zero pending_tick is supported when fused with preceding Or32 (u8 mask + tick8)!
                     pending_tick <= 255
@@ -2003,7 +2663,7 @@ impl<'a> Lowerer<'a> {
                         return false;
                     }
                     match cmp_op {
-                        Cmp::Eq | Cmp::Ne | Cmp::SLt => i16::try_from(imm as u32 as i32).is_ok(),
+                        Cmp::Eq | Cmp::Ne | Cmp::SLt | Cmp::SLe => i16::try_from(imm as u32 as i32).is_ok(),
                         Cmp::ULt => u16::try_from(imm as u32).is_ok(),
                         _ => false,
                     }
@@ -2032,6 +2692,7 @@ impl<'a> Lowerer<'a> {
             if !self.scratch.needed[v.0 as usize]
                 || self.scratch.cold_only[v.0 as usize]
                 || self.scratch.elided_cast[v.0 as usize]
+                || self.is_elided_get(v)
                 || matches!(self.f.inst(v).op, IrOp::Const(_) | IrOp::Assumed(_) | IrOp::Vector(_))
             {
                 continue;
@@ -2047,12 +2708,13 @@ impl<'a> Lowerer<'a> {
         }
         let v0 = slice[0];
 
-        // Batch up to 4 consecutive non-pinned Get32 or Get64, skipping non-emitting ops!
+        // Batch up to 4 consecutive non-pinned, non-shadowed Get32 or Get64, skipping non-emitting ops!
         if let IrOp::Get(r0) = self.f.inst(v0).op {
             let pin = self.setup.tuning.pinned;
-            let not_pin = |r| pin[0] != Some(r) && pin[1] != Some(r);
+            let not_pin_or_shadow =
+                |r: Reg| pin[0] != Some(r) && pin[1] != Some(r) && self.setup.reg_shadow[r.0 as usize].is_none();
             let g0 = &self.setup.setup.guest.regs[r0.0 as usize];
-            if not_pin(r0)
+            if not_pin_or_shadow(r0)
                 && matches!(g0.ty, Type::I32 | Type::I64)
                 && g0.offset <= u16::MAX as u32
                 && let VLoc::VReg(d0) = self.scratch.locs[v0.0 as usize]
@@ -2066,6 +2728,7 @@ impl<'a> Lowerer<'a> {
                     if !self.scratch.needed[vk.0 as usize]
                         || self.scratch.cold_only[vk.0 as usize]
                         || self.scratch.elided_cast[vk.0 as usize]
+                        || self.is_elided_get(vk)
                         || matches!(self.f.inst(vk).op, IrOp::Const(_) | IrOp::Assumed(_))
                         || matches!(self.scratch.locs[vk.0 as usize], VLoc::Pin0 | VLoc::Pin1)
                     {
@@ -2073,7 +2736,7 @@ impl<'a> Lowerer<'a> {
                         continue;
                     }
                     if let IrOp::Get(rk) = self.f.inst(vk).op
-                        && not_pin(rk)
+                        && not_pin_or_shadow(rk)
                         && let VLoc::VReg(dk) = self.scratch.locs[vk.0 as usize]
                     {
                         let gk = &self.setup.setup.guest.regs[rk.0 as usize];
@@ -2175,11 +2838,753 @@ impl<'a> Lowerer<'a> {
             return Some(i1 + 1);
         }
 
+        // Check(Ask::Address) + Fast Unmasked Load(32be or 8u) on Space 0 (1-compare check, 0 frame loads)!
+        if self.setup.space0_unmasked_32
+            && let (
+                IrOp::Check { space: sp0, base: b0, lo: lo0, hi: hi0, align: a0, ask: Ask::Address, exit: e0 },
+                IrOp::Load { acc, base: b1, offset: off1, known: k1, .. },
+            ) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && sp0.0 == 0
+            && acc.space.0 == 0
+            && b0 == b1
+            && a0 == 1
+            && i16::try_from(off1).is_ok()
+            && hi0 > lo0
+            && ((acc.bytes == 4 && acc.big && (self.f.inst(v1).ty == Some(Type::I32) || !acc.signed))
+                || (acc.bytes == 1 && !acc.signed))
+            && let (VLoc::VReg(ba), VLoc::VReg(dst_val)) =
+                (self.scratch.locs[b0.0 as usize], self.scratch.locs[v1.0 as usize])
+        {
+            let sp = &self.setup.setup.guest.spaces[0];
+            let fast1 = k1 == Known::Fast || (k1 == Known::Address && !sp.guarded) || sp.open();
+            let len = (i64::from(hi0) - i64::from(lo0)) as u64;
+            if fast1
+                && sp.addr == Type::I32
+                && let Some(piece_size) = sp.piece()
+                && len <= piece_size
+            {
+                let cold_idx = self.add_cold_exit(Why::Check, e0);
+                let stub = self.add_cold_stub(cold_idx);
+                let lo_sub = (lo0 as u32).wrapping_sub(sp.check_value as u32);
+                let limit = (piece_size - len) as u32;
+                let op = if acc.bytes == 4 { Op::FusedCheckAddr32Ld32be } else { Op::FusedCheckAddr32Ld8u };
+                self.push_op(enc(op, dst_val, ba, lo_sub));
+                let w2 = self.code.len();
+                self.code.push(u64::from(limit) | (u64::from(off1 as i16 as u16) << 32));
+                self.fixups.push(Fixup::Hi16(w2, Target::ColdStub(stub)));
+                self.live_acc_i = Some(v1);
+                return Some(i1 + 1);
+            }
+        }
+
+        // Get32(r) + Check(Ask::Address) [+ optional Fast Unmasked Load(32be or 8u)] on Space 0!
+        if self.setup.space0_unmasked_32
+            && let (
+                IrOp::Get(r),
+                IrOp::Check { space: sp0, base: b0, lo: lo0, hi: hi0, align: a0, ask: Ask::Address, exit: e0 },
+            ) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && b0 == v0
+            && sp0.0 == 0
+            && self.setup.reg_shadow[r.0 as usize].is_none()
+            && self.setup.tuning.pinned[0] != Some(r)
+            && self.setup.tuning.pinned[1] != Some(r)
+            && self.setup.setup.guest.regs[r.0 as usize].ty == Type::I32
+            && self.setup.setup.guest.regs[r.0 as usize].offset <= u16::MAX as u32
+            && i16::try_from(lo0).is_ok()
+            && hi0 > lo0
+            && let VLoc::VReg(dst_base) = self.scratch.locs[v0.0 as usize]
+        {
+            let sp = &self.setup.setup.guest.spaces[0];
+            let reg_off = self.setup.setup.guest.regs[r.0 as usize].offset as u16;
+            let len = (i64::from(hi0) - i64::from(lo0)) as u32;
+            if sp.addr == Type::I32 {
+                // Try 3-op fusion: Get32 + CheckAddr32Fast + Ld32be/Ld8u!
+                if a0 <= 16
+                    && len < 4096
+                    && let Some(i2) = self.next_emitted(slice, i1 + 1)
+                    && let IrOp::Load { acc, base: b2, offset: off2, known: k2, .. } = self.f.inst(slice[i2]).op
+                    && b2 == v0
+                    && acc.space.0 == 0
+                    && i16::try_from(off2).is_ok()
+                    && ((acc.bytes == 4 && acc.big && (self.f.inst(slice[i2]).ty == Some(Type::I32) || !acc.signed))
+                        || (acc.bytes == 1 && !acc.signed))
+                    && let VLoc::VReg(dst_val) = self.scratch.locs[slice[i2].0 as usize]
+                {
+                    let fast2 = k2 == Known::Fast || (k2 == Known::Address && !sp.guarded) || sp.open();
+                    if fast2 {
+                        let cold_idx = self.add_cold_exit(Why::Check, e0);
+                        let stub = self.add_cold_stub(cold_idx);
+                        let op = if acc.bytes == 4 {
+                            Op::FusedGet32CheckAddr32Ld32be
+                        } else {
+                            Op::FusedGet32CheckAddr32Ld8u
+                        };
+                        self.push_op(enc_lohi(op, dst_base, dst_val, reg_off, off2 as u16));
+                        let w2 = self.code.len();
+                        let meta = u64::from(lo0 as u16)
+                            | (u64::from(len & 0xfff) << 16)
+                            | (u64::from(a0.saturating_sub(1) & 0xf) << 28);
+                        self.code.push(meta);
+                        self.fixups.push(Fixup::Upper32(w2, Target::ColdStub(stub)));
+                        self.live_acc_i = Some(slice[i2]);
+                        return Some(i2 + 1);
+                    }
+                }
+                let cold_idx = self.add_cold_exit(Why::Check, e0);
+                let stub = self.add_cold_stub(cold_idx);
+                self.push_op(enc_lohi(
+                    Op::FusedGet32CheckAddr32Fast,
+                    dst_base,
+                    a0.saturating_sub(1),
+                    reg_off,
+                    lo0 as u16,
+                ));
+                let w2 = self.code.len();
+                self.code.push(u64::from(len));
+                self.fixups.push(Fixup::Upper32(w2, Target::ColdStub(stub)));
+                self.live_acc_i = Some(v0);
+                return Some(i1 + 1);
+            }
+        }
+
+        // Get32(r) + Checked Unmasked Load(32be or 8u) on Space 0!
+        if self.setup.space0_unmasked_32
+            && let (IrOp::Get(r), IrOp::Load { acc, base: b1, offset: off1, known: k1, exit: e1 }) =
+                (self.f.inst(v0).op, self.f.inst(v1).op)
+            && b1 == v0
+            && acc.space.0 == 0
+            && k1 == Known::Nothing
+            && self.setup.reg_shadow[r.0 as usize].is_none()
+            && self.setup.tuning.pinned[0] != Some(r)
+            && self.setup.tuning.pinned[1] != Some(r)
+            && self.setup.setup.guest.regs[r.0 as usize].ty == Type::I32
+            && self.setup.setup.guest.regs[r.0 as usize].offset <= u16::MAX as u32
+            && i16::try_from(off1).is_ok()
+            && ((acc.bytes == 4 && acc.big && (self.f.inst(v1).ty == Some(Type::I32) || !acc.signed))
+                || (acc.bytes == 1 && !acc.signed))
+            && let (VLoc::VReg(dst_base), VLoc::VReg(dst_val)) =
+                (self.scratch.locs[v0.0 as usize], self.scratch.locs[v1.0 as usize])
+        {
+            let sp = &self.setup.setup.guest.spaces[0];
+            if !sp.guarded && !sp.open() && sp.unaligned {
+                let reg_off = self.setup.setup.guest.regs[r.0 as usize].offset as u16;
+                let cold_idx = self.add_load_cold_exit(v1, acc, v0, off1, k1, e1);
+                let op = if acc.bytes == 4 { Op::FusedGet32Ld32beChk } else { Op::FusedGet32Ld8uChk };
+                self.push_op(enc_lohi(op, dst_base, dst_val, reg_off, off1 as u16));
+                let p = self.code.len();
+                self.code.push(0);
+                self.cold_patches.push((p, cold_idx));
+                self.live_acc_i = Some(v1);
+                return Some(i1 + 1);
+            }
+        }
+
+        // Checked Unmasked Ld8uChk(base, off) + Add32(base, i8) -> FusedLd8uChkAdd32Vi (#1 bigram in P+!)
+        if self.setup.space0_unmasked_32
+            && let (
+                IrOp::Load { acc, base: b0, offset: off0, known: k0, exit: e0 },
+                IrOp::Bin(op @ (Bin::Add | Bin::Sub), a1, b1),
+            ) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && acc.space.0 == 0
+            && acc.bytes == 1
+            && !acc.signed
+            && k0 == Known::Nothing
+            && i16::try_from(off0).is_ok()
+            && self.f.inst(v1).ty == Some(Type::I32)
+            && let (VLoc::VReg(dst_ld), VLoc::VReg(base_slot), VLoc::VReg(dst_add)) =
+                (self.scratch.locs[v0.0 as usize], self.scratch.locs[b0.0 as usize], self.scratch.locs[v1.0 as usize])
+            && dst_ld != dst_add
+        {
+            let sp = &self.setup.setup.guest.spaces[0];
+            let delta = if op == Bin::Add {
+                if a1 == b0 {
+                    self.const_val(b1).map(|k| k as i32)
+                } else if b1 == b0 {
+                    self.const_val(a1).map(|k| k as i32)
+                } else {
+                    None
+                }
+            } else if a1 == b0 {
+                self.const_val(b1).map(|k| (k as i32).wrapping_neg())
+            } else {
+                None
+            };
+            if !sp.guarded
+                && !sp.open()
+                && sp.unaligned
+                && let Some(d) = delta
+                && i8::try_from(d).is_ok()
+            {
+                let cold_idx = self.add_load_cold_exit(v0, acc, b0, off0, k0, e0);
+                self.push_op(enc_abcd(Op::FusedLd8uChkAdd32Vi, dst_ld, base_slot, dst_add, d as i8 as u8, off0 as u16));
+                let p = self.code.len();
+                self.code.push(0);
+                self.cold_patches.push((p, cold_idx));
+                self.live_acc_i = Some(v1);
+                return Some(i1 + 1);
+            }
+        }
+
+        // Checked Unmasked St8Chk(base, off, val) + Add32(base, i8) -> FusedSt8ChkAdd32Vi
+        if self.setup.space0_unmasked_32
+            && let (
+                IrOp::Store { acc, base: b0, offset: off0, value: val0, known: k0, exit: e0 },
+                IrOp::Bin(op @ (Bin::Add | Bin::Sub), a1, b1),
+            ) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && acc.space.0 == 0
+            && acc.bytes == 1
+            && k0 == Known::Nothing
+            && i16::try_from(off0).is_ok()
+            && self.f.inst(v1).ty == Some(Type::I32)
+            && let (VLoc::VReg(val_slot), VLoc::VReg(base_slot), VLoc::VReg(dst_add)) =
+                (self.scratch.locs[val0.0 as usize], self.scratch.locs[b0.0 as usize], self.scratch.locs[v1.0 as usize])
+        {
+            let sp = &self.setup.setup.guest.spaces[0];
+            let delta = if op == Bin::Add {
+                if a1 == b0 {
+                    self.const_val(b1).map(|k| k as i32)
+                } else if b1 == b0 {
+                    self.const_val(a1).map(|k| k as i32)
+                } else {
+                    None
+                }
+            } else if a1 == b0 {
+                self.const_val(b1).map(|k| (k as i32).wrapping_neg())
+            } else {
+                None
+            };
+            if !sp.guarded
+                && !sp.open()
+                && sp.unaligned
+                && sp.protect.is_none_or(|p| p.shift >= 3)
+                && sp.dirty.is_none_or(|d| d.shift >= 3)
+                && let Some(d) = delta
+                && i8::try_from(d).is_ok()
+            {
+                let cold_idx = self.add_cold_exit(Why::Slow(acc), e0);
+                let (bk, bs) = self.cold_loc(b0);
+                let (vk, vs) = self.cold_loc(val0);
+                let c = &mut self.cold[cold_idx];
+                c.space_id = 0;
+                c.bytes = 1;
+                c.big = 0;
+                c.base_loc_kind = bk;
+                c.base_slot = bs;
+                c.val_loc_kind = vk;
+                c.val_slot = vs;
+                c.offset = off0;
+                c.known = k0 as u8;
+                self.push_op(enc_abcd(
+                    Op::FusedSt8ChkAdd32Vi,
+                    val_slot,
+                    base_slot,
+                    dst_add,
+                    d as i8 as u8,
+                    off0 as u16,
+                ));
+                let p = self.code.len();
+                self.code.push(0);
+                self.cold_patches.push((p, cold_idx));
+                self.live_acc_i = Some(v1);
+                return Some(i1 + 1);
+            }
+        }
+
+        // Check(Ask::Address) + Check(Ask::Tables) on same Space 0 base (no protect, i16 spans)
+        if let (
+            IrOp::Check { space: sp0, base: b0, lo: lo0, hi: hi0, align: a0, ask: Ask::Address, exit: e0 },
+            IrOp::Check { space: sp1, base: b1, lo: lo1, hi: hi1, align: a1, ask: Ask::Tables, .. },
+        ) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && sp0.0 == 0
+            && sp1.0 == 0
+            && b0 == b1
+            && a0 <= 16
+            && a1 <= 15
+            && hi0 > lo0
+            && hi1 > lo1
+        {
+            let sp = &self.setup.setup.guest.spaces[0];
+            if !sp.guarded
+                && sp.addr == Type::I32
+                && let Some(piece_size) = sp.piece()
+                && sp.protect.is_none()
+                && let Some(dirty) = sp.dirty
+            {
+                let len0 = (i64::from(hi0) - i64::from(lo0)) as u64;
+                let end = if i64::from(hi1) - i64::from(lo1) <= i64::from(a1) {
+                    i64::from(lo1)
+                } else {
+                    (i64::from(hi1) - 1 - i64::from(dirty.beyond)).max(i64::from(lo1))
+                };
+                // Fast 1-compare + 2-mark variant (no loop, no protect check, 0 address-mask frame loads)!
+                if a0 == 1
+                    && len0 <= piece_size
+                    && (sp.check_value & sp.offset_mask) == 0
+                    && i64::from(lo1) >= i64::from(lo0)
+                    && end < i64::from(hi0)
+                    && (end - i64::from(lo1)) <= (1i64 << dirty.shift)
+                    && let Ok(d0) = u8::try_from(i64::from(lo1) - i64::from(lo0))
+                    && let Ok(d1) = u8::try_from(end - i64::from(lo0))
+                {
+                    let bl = self.scratch.locs[b0.0 as usize];
+                    let lo_sub = (lo0 as u32).wrapping_sub(sp.check_value as u32);
+                    let limit = (piece_size - len0) as u32;
+                    if bl == VLoc::Pin0 {
+                        let cold_idx = self.add_cold_exit(Why::Check, e0);
+                        let stub = self.add_cold_stub(cold_idx);
+                        self.push_op(enc(Op::FusedCheckAddr32Tables2P0, d0, d1, lo_sub));
+                        let w2 = self.code.len();
+                        self.code.push(u64::from(limit));
+                        self.fixups.push(Fixup::Upper32(w2, Target::ColdStub(stub)));
+                        return Some(i1 + 1);
+                    }
+                    if d0 == 0
+                        && let VLoc::VReg(sb) = bl
+                    {
+                        let cold_idx = self.add_cold_exit(Why::Check, e0);
+                        let stub = self.add_cold_stub(cold_idx);
+                        self.push_op(enc(Op::FusedCheckAddr32Tables2V, sb, d1, lo_sub));
+                        let w2 = self.code.len();
+                        self.code.push(u64::from(limit));
+                        self.fixups.push(Fixup::Upper32(w2, Target::ColdStub(stub)));
+                        return Some(i1 + 1);
+                    }
+                }
+                if i16::try_from(lo0).is_ok()
+                    && i16::try_from(hi0).is_ok()
+                    && i16::try_from(lo1).is_ok()
+                    && i16::try_from(hi1).is_ok()
+                {
+                    let base_a = match self.scratch.locs[b0.0 as usize] {
+                        VLoc::Pin0 => 255u8,
+                        VLoc::Pin1 => 254u8,
+                        _ => self.ensure_vreg(b0, SCRATCH_S0),
+                    };
+                    let cold_idx = self.add_cold_exit(Why::Check, e0);
+                    let stub = self.add_cold_stub(cold_idx);
+                    let flags = (a0.saturating_sub(1) & 0x0f) | ((a1 & 0x0f) << 4);
+                    self.push_op(enc_lohi(Op::FusedCheckAddr32TablesFast, base_a, flags, lo0 as u16, hi0 as u16));
+                    let w2 = self.code.len();
+                    self.code.push(u64::from(lo1 as u16) | (u64::from(hi1 as u16) << 16));
+                    self.fixups.push(Fixup::Upper32(w2, Target::ColdStub(stub)));
+                    return Some(i1 + 1);
+                }
+            }
+        }
+
+        // Four or two consecutive fast unmasked 32-bit big-endian loads from the same base!
+        if self.setup.space0_unmasked_32
+            && let (
+                IrOp::Load { acc: acc0, base: b0, offset: off0, known: k0, .. },
+                IrOp::Load { acc: acc1, base: b1, offset: off1, known: k1, .. },
+            ) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && b0 == b1
+            && b1 != v0
+            && acc0.space.0 == 0
+            && acc1.space.0 == 0
+            && acc0.bytes == 4
+            && acc1.bytes == 4
+            && acc0.big
+            && acc1.big
+            && self.f.inst(v0).ty == Some(Type::I32)
+            && self.f.inst(v1).ty == Some(Type::I32)
+            && let (VLoc::VReg(d0), VLoc::VReg(d1)) =
+                (self.scratch.locs[v0.0 as usize], self.scratch.locs[v1.0 as usize])
+        {
+            let s0 = &self.setup.setup.guest.spaces[0];
+            let is_fast_ld = |k: Known| k == Known::Fast || (k == Known::Address && !s0.guarded) || s0.open();
+            if is_fast_ld(k0) && is_fast_ld(k1) {
+                let bl = self.scratch.locs[b0.0 as usize];
+                if let VLoc::VReg(sb) = bl
+                    && i16::try_from(off0).is_ok()
+                    && i16::try_from(off1).is_ok()
+                    && let Some(i2) = self.next_emitted(slice, i1 + 1)
+                    && let Some(i3) = self.next_emitted(slice, i2 + 1)
+                    && let (
+                        IrOp::Load { acc: acc2, base: b2, offset: off2, known: k2, .. },
+                        IrOp::Load { acc: acc3, base: b3, offset: off3, known: k3, .. },
+                    ) = (self.f.inst(slice[i2]).op, self.f.inst(slice[i3]).op)
+                    && b2 == b0
+                    && b3 == b0
+                    && b0 != v1
+                    && b0 != slice[i2]
+                    && acc2.space.0 == 0
+                    && acc3.space.0 == 0
+                    && acc2.bytes == 4
+                    && acc3.bytes == 4
+                    && acc2.big
+                    && acc3.big
+                    && is_fast_ld(k2)
+                    && is_fast_ld(k3)
+                    && self.f.inst(slice[i2]).ty == Some(Type::I32)
+                    && self.f.inst(slice[i3]).ty == Some(Type::I32)
+                    && i16::try_from(off2).is_ok()
+                    && i16::try_from(off3).is_ok()
+                    && let (VLoc::VReg(d2), VLoc::VReg(d3)) =
+                        (self.scratch.locs[slice[i2].0 as usize], self.scratch.locs[slice[i3].0 as usize])
+                {
+                    self.push_op(enc_abcd(Op::FusedLd32be4V, d0, d1, d2, d3, u16::from(sb)));
+                    let offs = u64::from(off0 as i16 as u16)
+                        | (u64::from(off1 as i16 as u16) << 16)
+                        | (u64::from(off2 as i16 as u16) << 32)
+                        | (u64::from(off3 as i16 as u16) << 48);
+                    self.code.push(offs);
+                    self.live_acc_i = Some(slice[i3]);
+                    return Some(i3 + 1);
+                }
+                if bl == VLoc::Pin0 && i16::try_from(off0).is_ok() && i16::try_from(off1).is_ok() {
+                    self.push_op(enc_lohi(Op::FusedLd32be2P0, d0, d1, off0 as u16, off1 as u16));
+                    self.live_acc_i = Some(v1);
+                    return Some(i1 + 1);
+                }
+                if let VLoc::VReg(sb) = bl {
+                    self.push_op(enc_abcd(Op::FusedLd32be2V, d0, d1, sb, 0, 0));
+                    self.code.push(u64::from(off0 as u32) | (u64::from(off1 as u32) << 32));
+                    self.live_acc_i = Some(v1);
+                    return Some(i1 + 1);
+                }
+            }
+        }
+
+        // Four or two consecutive fast unmasked 32-bit big-endian stores to the same base!
+        if self.setup.space0_unmasked_32
+            && let (
+                IrOp::Store { acc: acc0, base: b0, offset: off0, value: val0, known: k0, .. },
+                IrOp::Store { acc: acc1, base: b1, offset: off1, value: val1, known: k1, .. },
+            ) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && b0 == b1
+            && acc0.space.0 == 0
+            && acc1.space.0 == 0
+            && acc0.bytes == 4
+            && acc1.bytes == 4
+            && acc0.big
+            && acc1.big
+            && let (VLoc::VReg(sb), VLoc::VReg(sv0), VLoc::VReg(sv1)) = (
+                self.scratch.locs[b0.0 as usize],
+                self.scratch.locs[val0.0 as usize],
+                self.scratch.locs[val1.0 as usize],
+            )
+        {
+            let s0 = &self.setup.setup.guest.spaces[0];
+            let is_fast_st = |k: Known| k == Known::Fast || (s0.open() && s0.protect.is_none() && s0.dirty.is_none());
+            if is_fast_st(k0) && is_fast_st(k1) {
+                if i16::try_from(off0).is_ok()
+                    && i16::try_from(off1).is_ok()
+                    && let Some(i2) = self.next_emitted(slice, i1 + 1)
+                    && let Some(i3) = self.next_emitted(slice, i2 + 1)
+                    && let (
+                        IrOp::Store { acc: acc2, base: b2, offset: off2, value: val2, known: k2, .. },
+                        IrOp::Store { acc: acc3, base: b3, offset: off3, value: val3, known: k3, .. },
+                    ) = (self.f.inst(slice[i2]).op, self.f.inst(slice[i3]).op)
+                    && b2 == b0
+                    && b3 == b0
+                    && acc2.space.0 == 0
+                    && acc3.space.0 == 0
+                    && acc2.bytes == 4
+                    && acc3.bytes == 4
+                    && acc2.big
+                    && acc3.big
+                    && is_fast_st(k2)
+                    && is_fast_st(k3)
+                    && i16::try_from(off2).is_ok()
+                    && i16::try_from(off3).is_ok()
+                    && let (VLoc::VReg(sv2), VLoc::VReg(sv3)) =
+                        (self.scratch.locs[val2.0 as usize], self.scratch.locs[val3.0 as usize])
+                {
+                    self.push_op(enc_abcd(Op::FusedSt32be4V, sv0, sv1, sv2, sv3, u16::from(sb)));
+                    let offs = u64::from(off0 as i16 as u16)
+                        | (u64::from(off1 as i16 as u16) << 16)
+                        | (u64::from(off2 as i16 as u16) << 32)
+                        | (u64::from(off3 as i16 as u16) << 48);
+                    self.code.push(offs);
+                    return Some(i3 + 1);
+                }
+                self.push_op(enc_abcd(Op::FusedSt32be2V, sv0, sv1, sb, 0, 0));
+                self.code.push(u64::from(off0 as u32) | (u64::from(off1 as u32) << 32));
+                return Some(i1 + 1);
+            }
+        }
+
+        // And32(v/acc_i, imm32) + Poll (uncounted with stop byte) -> FusedAnd32{Ai,Vi}PollUncounted
+        if !self.setup.setup.layout.counts
+            && self.setup.setup.layout.stop.is_some()
+            && self.f.inst(v0).ty == Some(Type::I32)
+            && let (IrOp::Bin(Bin::And, a, b), IrOp::Poll { exit }) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && let VLoc::VReg(dst) = self.scratch.locs[v0.0 as usize]
+            && let Some((src, mask)) = self.const_val(b).map(|k| (a, k)).or_else(|| self.const_val(a).map(|k| (b, k)))
+        {
+            let cold_idx = self.add_cold_exit(Why::Deadline, exit);
+            let stub = self.add_cold_stub(cold_idx);
+            if self.live_acc_i == Some(src) {
+                self.push_op(enc(Op::FusedAnd32AiPollUncounted, dst, 0, mask as u32));
+            } else {
+                let ss = self.ensure_vreg(src, SCRATCH_S0);
+                self.push_op(enc(Op::FusedAnd32ViPollUncounted, dst, ss, mask as u32));
+            }
+            let w2 = self.code.len();
+            self.code.push(0);
+            self.fixups.push(Fixup::Lower32(w2, Target::ColdStub(stub)));
+            self.live_acc_i = Some(v0);
+            return Some(i1 + 1);
+        }
+
         if !self.is_single_use(v0) {
             return None;
         }
         let ty0 = self.f.inst(v0).ty;
         let ty1 = self.f.inst(v1).ty;
+
+        // Get32(r) + Fast Unmasked St32be(base, off, v0) -> FusedGet32St32beV (#1 bigram in P+!)
+        if self.setup.space0_unmasked_32
+            && ty0 == Some(Type::I32)
+            && let (IrOp::Get(r), IrOp::Store { acc, base, offset, value, known, .. }) =
+                (self.f.inst(v0).op, self.f.inst(v1).op)
+            && value == v0
+            && self.setup.reg_shadow[r.0 as usize].is_none()
+            && self.setup.tuning.pinned[0] != Some(r)
+            && self.setup.tuning.pinned[1] != Some(r)
+            && acc.space.0 == 0
+            && acc.bytes == 4
+            && acc.big
+            && i16::try_from(offset).is_ok()
+            && let VLoc::VReg(sb) = self.scratch.locs[base.0 as usize]
+        {
+            let s0 = &self.setup.setup.guest.spaces[0];
+            let reg_off = self.setup.setup.guest.regs[r.0 as usize].offset;
+            if reg_off <= u16::MAX as u32
+                && (known == Known::Fast || (s0.open() && s0.protect.is_none() && s0.dirty.is_none()))
+            {
+                self.push_op(enc_lohi(Op::FusedGet32St32beV, 0, sb, reg_off as u16, offset as u16));
+                return Some(i1 + 1);
+            }
+        }
+
+        // Get32(r) + SExt(I32 -> I64, v0) -> FusedGet32Sext64
+        if ty0 == Some(Type::I32)
+            && ty1 == Some(Type::I64)
+            && let (IrOp::Get(r), IrOp::Cast(Cast::SExt, s)) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && s == v0
+            && self.setup.reg_shadow[r.0 as usize].is_none()
+            && self.setup.tuning.pinned[0] != Some(r)
+            && self.setup.tuning.pinned[1] != Some(r)
+            && let VLoc::VReg(dst) = self.scratch.locs[v1.0 as usize]
+        {
+            let reg_off = self.setup.setup.guest.regs[r.0 as usize].offset;
+            self.push_op(enc(Op::FusedGet32Sext64, dst, 0, reg_off));
+            self.live_acc_i = Some(v1);
+            return Some(i1 + 1);
+        }
+
+        // Pointer chase: Ld32beChk(base, off0) -> Ld32beChk(v0, off1) -> FusedLd32beChkChase
+        if self.setup.space0_unmasked_32
+            && let (
+                IrOp::Load { acc: acc0, base: b0, offset: off0, known: k0, exit: e0 },
+                IrOp::Load { acc: acc1, base: b1, offset: off1, known: k1, exit: e1 },
+            ) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && b1 == v0
+            && acc0.space.0 == 0
+            && acc1.space.0 == 0
+            && acc0.bytes == 4
+            && acc1.bytes == 4
+            && acc0.big
+            && acc1.big
+            && k0 == Known::Nothing
+            && k1 == Known::Nothing
+            && (ty0 == Some(Type::I32) || !acc0.signed)
+            && (ty1 == Some(Type::I32) || !acc1.signed)
+            && i16::try_from(off0).is_ok()
+            && i16::try_from(off1).is_ok()
+            && let (VLoc::VReg(sb), VLoc::VReg(dst1)) =
+                (self.scratch.locs[b0.0 as usize], self.scratch.locs[v1.0 as usize])
+        {
+            let sp = &self.setup.setup.guest.spaces[0];
+            if !sp.guarded && !sp.open() && sp.unaligned {
+                let c0 = self.add_load_cold_exit(v0, acc0, b0, off0, k0, e0);
+                let c1 = self.add_load_cold_exit(v1, acc1, v0, off1, k1, e1);
+                self.push_op(enc_lohi(Op::FusedLd32beChkChase, dst1, sb, off0 as u16, off1 as u16));
+                let p0 = self.code.len();
+                self.code.push(0);
+                self.cold_patches.push((p0, c0));
+                let p1 = self.code.len();
+                self.code.push(0);
+                self.cold_patches.push((p1, c1));
+                self.live_acc_i = Some(v1);
+                return Some(i1 + 1);
+            }
+        }
+
+        // Get64(r) + FCut(v0) + Fast Unmasked St32be(base, off, v1) -> FusedGet64FcutSt32beV
+        if self.setup.space0_unmasked_32
+            && ty0 == Some(Type::I64)
+            && let (IrOp::Get(r), IrOp::Cast(Cast::FCut, s)) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && s == v0
+            && self.is_single_use(v1)
+            && self.setup.reg_shadow[r.0 as usize].is_none()
+            && self.setup.tuning.pinned[0] != Some(r)
+            && self.setup.tuning.pinned[1] != Some(r)
+            && let Some(i2) = self.next_emitted(slice, i1 + 1)
+            && let IrOp::Store { acc, base, offset, value, known, .. } = self.f.inst(slice[i2]).op
+            && value == v1
+            && acc.space.0 == 0
+            && acc.bytes == 4
+            && acc.big
+            && i16::try_from(offset).is_ok()
+            && let VLoc::VReg(sb) = self.scratch.locs[base.0 as usize]
+        {
+            let s0 = &self.setup.setup.guest.spaces[0];
+            let reg_off = self.setup.setup.guest.regs[r.0 as usize].offset;
+            if reg_off <= u16::MAX as u32
+                && (known == Known::Fast || (s0.open() && s0.protect.is_none() && s0.dirty.is_none()))
+            {
+                self.push_op(enc_lohi(Op::FusedGet64FcutSt32beV, 0, sb, reg_off as u16, offset as u16));
+                return Some(i2 + 1);
+            }
+        }
+
+        // Get32(r) + And32/Add32(v0, imm16) -> FusedGet32And32Imm / FusedGet32Add32Imm
+        if ty0 == Some(Type::I32)
+            && ty1 == Some(Type::I32)
+            && let (IrOp::Get(r), IrOp::Bin(op @ (Bin::And | Bin::Add), a, b)) =
+                (self.f.inst(v0).op, self.f.inst(v1).op)
+            && self.setup.reg_shadow[r.0 as usize].is_none()
+            && self.setup.tuning.pinned[0] != Some(r)
+            && self.setup.tuning.pinned[1] != Some(r)
+            && let VLoc::VReg(dst) = self.scratch.locs[v1.0 as usize]
+        {
+            let reg_off = self.setup.setup.guest.regs[r.0 as usize].offset;
+            let other = if a == v0 {
+                self.const_val(b)
+            } else if b == v0 {
+                self.const_val(a)
+            } else {
+                None
+            };
+            if reg_off <= u16::MAX as u32
+                && let Some(imm) = other
+            {
+                if op == Bin::And && u16::try_from(imm as u32).is_ok() {
+                    self.push_op(enc_lohi(Op::FusedGet32And32Imm, dst, 0, reg_off as u16, imm as u16));
+                    self.live_acc_i = Some(v1);
+                    return Some(i1 + 1);
+                }
+                if op == Bin::Add
+                    && i16::try_from(imm as u32 as i32).is_ok()
+                    && (self.setup.custom_ops.is_empty()
+                        || !self.next_emitted(slice, i1 + 1).is_some_and(
+                            |i2| matches!(self.f.inst(slice[i2]).op, IrOp::Bin(Bin::Add, x, y) if x == v1 || y == v1),
+                        ))
+                {
+                    self.push_op(enc_lohi(Op::FusedGet32Add32Imm, dst, 0, reg_off as u16, imm as u16));
+                    self.live_acc_i = Some(v1);
+                    return Some(i1 + 1);
+                }
+            }
+        }
+
+        // Shl32(x, imm) + Or32(v0, y) -> FusedShl32Or32V
+        if ty0 == Some(Type::I32)
+            && ty1 == Some(Type::I32)
+            && let (IrOp::Bin(Bin::Shl, x, sh), IrOp::Bin(Bin::Or, a, b)) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && let Some(sh_k) = self.const_val(sh)
+            && let VLoc::VReg(dst) = self.scratch.locs[v1.0 as usize]
+            && let Some(y) = if a == v0 {
+                Some(b)
+            } else if b == v0 {
+                Some(a)
+            } else {
+                None
+            }
+            && self.const_val(y).is_none()
+        {
+            let sx = self.ensure_vreg(x, SCRATCH_S0);
+            let sy = self.ensure_vreg(y, SCRATCH_S1);
+            self.push_op(enc_abcd(Op::FusedShl32Or32V, dst, sx, sy, (sh_k & 31) as u8, 0));
+            self.live_acc_i = Some(v1);
+            return Some(i1 + 1);
+        }
+
+        // ShrU32(x, imm) + And32(v0, imm32) -> FusedShru32And32V
+        if ty0 == Some(Type::I32)
+            && ty1 == Some(Type::I32)
+            && let (IrOp::Bin(Bin::ShrU, x, sh), IrOp::Bin(Bin::And, a, b)) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && let Some(sh_k) = self.const_val(sh)
+            && let VLoc::VReg(dst) = self.scratch.locs[v1.0 as usize]
+            && let Some(mask) = if a == v0 {
+                self.const_val(b)
+            } else if b == v0 {
+                self.const_val(a)
+            } else {
+                None
+            }
+        {
+            let sx = self.ensure_vreg(x, SCRATCH_S0);
+            self.push_op(enc_abcd(Op::FusedShru32And32V, dst, sx, (sh_k & 31) as u8, 0, 0));
+            self.code.push(mask as u32 as u64);
+            self.live_acc_i = Some(v1);
+            return Some(i1 + 1);
+        }
+
+        // Shl32(x, imm) + And32(v0, imm32) -> FusedShl32And32V
+        if ty0 == Some(Type::I32)
+            && ty1 == Some(Type::I32)
+            && let (IrOp::Bin(Bin::Shl, x, sh), IrOp::Bin(Bin::And, a, b)) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && let Some(sh_k) = self.const_val(sh)
+            && let VLoc::VReg(dst) = self.scratch.locs[v1.0 as usize]
+            && let Some(mask) = if a == v0 {
+                self.const_val(b)
+            } else if b == v0 {
+                self.const_val(a)
+            } else {
+                None
+            }
+        {
+            let sx = self.ensure_vreg(x, SCRATCH_S0);
+            self.push_op(enc_abcd(Op::FusedShl32And32V, dst, sx, (sh_k & 31) as u8, 0, 0));
+            self.code.push(mask as u32 as u64);
+            self.live_acc_i = Some(v1);
+            return Some(i1 + 1);
+        }
+
+        // FMul32/FAdd32/FSub32 + FToF(F64, v0) -> FusedF{mul,add,sub}32ToF64 (NanRule::First)
+        if self.setup.setup.guest.nan == NanRule::First
+            && ty0 == Some(Type::I32)
+            && ty1 == Some(Type::I64)
+            && let (IrOp::Bin(op @ (Bin::FMul | Bin::FAdd | Bin::FSub), a, b), IrOp::Cast(Cast::FToF, s)) =
+                (self.f.inst(v0).op, self.f.inst(v1).op)
+            && s == v0
+            && let VLoc::VReg(dst) = self.scratch.locs[v1.0 as usize]
+        {
+            let sa = self.ensure_vreg(a, SCRATCH_S0);
+            let sb = self.ensure_vreg(b, SCRATCH_S1);
+            let iop = match op {
+                Bin::FMul => Op::FusedFmul32ToF64,
+                Bin::FAdd => Op::FusedFadd32ToF64,
+                Bin::FSub => Op::FusedFsub32ToF64,
+                _ => unreachable!(),
+            };
+            self.push_op(enc_abcd(iop, dst, sa, sb, 0, 0));
+            self.live_acc_f = Some(v1);
+            self.live_acc_i = None;
+            return Some(i1 + 1);
+        }
+
+        // Cmp32(Eq/Ne, a, imm16) + Guard(v0) -> FusedGuardCmp32{Eq,Ne}Vi
+        if let (IrOp::Cmp(op @ (Cmp::Eq | Cmp::Ne), a, b), IrOp::Guard { cond, exit }) =
+            (self.f.inst(v0).op, self.f.inst(v1).op)
+            && cond == v0
+            && self.f.inst(a).ty == Some(Type::I32)
+            && let Some((x, imm)) = self.const_val(b).map(|k| (a, k)).or_else(|| self.const_val(a).map(|k| (b, k)))
+            && i16::try_from(imm as u32 as i32).is_ok()
+        {
+            let sx = self.ensure_vreg(x, SCRATCH_S0);
+            let cold_idx = self.add_cold_exit(Why::Guard, exit);
+            let stub = self.add_cold_stub(cold_idx);
+            let iop = if op == Cmp::Eq { Op::FusedGuardCmp32EqVi } else { Op::FusedGuardCmp32NeVi };
+            let at = self.code.len();
+            self.push_op(enc_lohi(iop, sx, 0, imm as u16, 0));
+            self.fixups.push(Fixup::Hi16(at, Target::ColdStub(stub)));
+            return Some(i1 + 1);
+        }
 
         // SExt(I32 -> I64, x) + Sub64(v0, imm32) -> FusedSext32Sub64Vi
         if ty0 == Some(Type::I64)
@@ -2257,7 +3662,9 @@ impl<'a> Lowerer<'a> {
             && acc.bytes == 4
             && acc.big
             && (self.setup.space0_unmasked_32 || self.setup.space0_masked_32)
-            && (known == Known::Fast || self.setup.setup.guest.spaces[0].open())
+            && (known == Known::Fast
+                || (known == Known::Address && !self.setup.setup.guest.spaces[0].guarded)
+                || self.setup.setup.guest.spaces[0].open())
             && let IrOp::Cast(Cast::FWiden, a) = self.f.inst(v1).op
             && a == v0
             && let VLoc::VReg(dst) = self.scratch.locs[v1.0 as usize]
@@ -2270,7 +3677,60 @@ impl<'a> Lowerer<'a> {
             return Some(i1 + 1);
         }
 
-        // FCut + Fast Space 0 Store32Be -> FusedFcutSt32be(Mask)V
+        // Checked Unmasked Ld8uChk(b0, off0) + St8Chk(b1, off1, v0) -> FusedLd8uChkSt8Chk
+        if self.setup.space0_unmasked_32
+            && let (
+                IrOp::Load { acc: acc0, base: b0, offset: off0, known: k0, exit: e0 },
+                IrOp::Store { acc: acc1, base: b1, offset: off1, value: val1, known: k1, exit: e1 },
+            ) = (self.f.inst(v0).op, self.f.inst(v1).op)
+            && val1 == v0
+            && acc0.space.0 == 0
+            && acc1.space.0 == 0
+            && acc0.bytes == 1
+            && !acc0.signed
+            && acc1.bytes == 1
+            && k0 == Known::Nothing
+            && k1 == Known::Nothing
+            && i8::try_from(off0).is_ok()
+            && i8::try_from(off1).is_ok()
+            && let (VLoc::VReg(sb0), VLoc::VReg(sb1)) =
+                (self.scratch.locs[b0.0 as usize], self.scratch.locs[b1.0 as usize])
+        {
+            let sp = &self.setup.setup.guest.spaces[0];
+            if !sp.guarded
+                && !sp.open()
+                && sp.unaligned
+                && sp.protect.is_none_or(|p| p.shift >= 3)
+                && sp.dirty.is_none_or(|d| d.shift >= 3)
+            {
+                let c0 = self.add_load_cold_exit(v0, acc0, b0, off0, k0, e0);
+                self.cold[c0].dst_loc_kind = LOC_ACC_I;
+                self.cold[c0].dst_slot = 0;
+                let c1 = self.add_cold_exit(Why::Slow(acc1), e1);
+                let (bk, bs) = self.cold_loc(b1);
+                let c = &mut self.cold[c1];
+                c.space_id = 0;
+                c.bytes = 1;
+                c.big = 0;
+                c.base_loc_kind = bk;
+                c.base_slot = bs;
+                c.val_loc_kind = LOC_ACC_I;
+                c.val_slot = 0;
+                c.offset = off1;
+                c.known = k1 as u8;
+                self.push_op(enc_abcd(Op::FusedLd8uChkSt8Chk, sb0, sb1, off0 as i8 as u8, off1 as i8 as u8, 0));
+                let p0 = self.code.len();
+                self.code.push(0);
+                self.cold_patches.push((p0, c0));
+                let p1 = self.code.len();
+                self.code.push(0);
+                self.cold_patches.push((p1, c1));
+                self.live_acc_i = None;
+                return Some(i1 + 1);
+            }
+        }
+
+        // FCut + Fast Space 0 Store32Be (or 2 consecutive FCut + Store32Be to same VReg base!)
         if let IrOp::Cast(Cast::FCut, src) = self.f.inst(v0).op
             && let IrOp::Store { acc, base, offset, value, known, .. } = self.f.inst(v1).op
             && value == v0
@@ -2283,6 +3743,30 @@ impl<'a> Lowerer<'a> {
                 known == Known::Fast || (s0.open() && s0.protect.is_none() && s0.dirty.is_none())
             }
         {
+            if self.setup.space0_unmasked_32
+                && let (VLoc::VReg(sa0), VLoc::VReg(sb)) =
+                    (self.scratch.locs[src.0 as usize], self.scratch.locs[base.0 as usize])
+                && let Some(i2) = self.next_emitted(slice, i1 + 1)
+                && let Some(i3) = self.next_emitted(slice, i2 + 1)
+                && self.is_single_use(slice[i2])
+                && let IrOp::Cast(Cast::FCut, src1) = self.f.inst(slice[i2]).op
+                && let IrOp::Store { acc: acc1, base: base1, offset: off1, value: val1, known: k1, .. } =
+                    self.f.inst(slice[i3]).op
+                && val1 == slice[i2]
+                && base1 == base
+                && acc1.space.0 == 0
+                && acc1.bytes == 4
+                && acc1.big
+                && {
+                    let s0 = &self.setup.setup.guest.spaces[0];
+                    k1 == Known::Fast || (s0.open() && s0.protect.is_none() && s0.dirty.is_none())
+                }
+                && let VLoc::VReg(sa1) = self.scratch.locs[src1.0 as usize]
+            {
+                self.push_op(enc_abcd(Op::FusedFcutSt32be2V, sa0, sa1, sb, 0, 0));
+                self.code.push(u64::from(offset as u32) | (u64::from(off1 as u32) << 32));
+                return Some(i3 + 1);
+            }
             let sa = self.ensure_vreg(src, SCRATCH_S0);
             let sb = self.ensure_vreg(base, SCRATCH_S1);
             let op = if self.setup.space0_masked_32 { Op::FusedFcutSt32beMaskV } else { Op::FusedFcutSt32beV };
@@ -2298,7 +3782,9 @@ impl<'a> Lowerer<'a> {
             && acc.bytes == 4
             && acc.big
             && (self.setup.space0_unmasked_32 || self.setup.space0_masked_32)
-            && (known == Known::Fast || self.setup.setup.guest.spaces[0].open())
+            && (known == Known::Fast
+                || (known == Known::Address && !self.setup.setup.guest.spaces[0].guarded)
+                || self.setup.setup.guest.spaces[0].open())
             && let IrOp::Bin(Bin::Add, a, b) = self.f.inst(v1).op
         {
             let other = if a == v0 {
@@ -2377,16 +3863,30 @@ impl<'a> Lowerer<'a> {
     fn would_fuse_pair(&self, v0: Value, v1: Value) -> bool {
         matches!(
             (self.f.inst(v0).op, self.f.inst(v1).op),
-            (IrOp::Get(_), IrOp::Get(_))
-                | (IrOp::Bin(Bin::Add | Bin::Sub, ..), IrOp::Bin(Bin::Add | Bin::Sub, ..))
+            (
+                IrOp::Get(_),
+                IrOp::Get(_)
+                    | IrOp::Store { .. }
+                    | IrOp::Load { .. }
+                    | IrOp::Check { ask: Ask::Address, .. }
+                    | IrOp::Cast(Cast::FCut | Cast::SExt, _)
+                    | IrOp::Bin(Bin::And | Bin::Add, ..)
+            ) | (IrOp::Bin(Bin::Add | Bin::Sub, ..), IrOp::Bin(Bin::Add | Bin::Sub, ..))
                 | (IrOp::Bin(Bin::Add, ..), IrOp::Cast(Cast::SExt, _))
                 | (IrOp::Bin(Bin::Add, ..), IrOp::Load { .. })
+                | (IrOp::Bin(Bin::And, ..), IrOp::Poll { .. })
+                | (IrOp::Bin(Bin::Shl, ..), IrOp::Bin(Bin::Add | Bin::Or | Bin::And, ..))
+                | (IrOp::Bin(Bin::ShrU | Bin::Rotr, ..), IrOp::Bin(Bin::And, ..))
+                | (IrOp::Bin(Bin::FMul | Bin::FAdd | Bin::FSub, ..), IrOp::Cast(Cast::FToF, _))
                 | (IrOp::Cast(Cast::SExt, _), IrOp::Bin(Bin::Sub, ..))
-                | (IrOp::Load { .. }, IrOp::Cast(Cast::FWiden, _))
+                | (
+                    IrOp::Load { .. },
+                    IrOp::Cast(Cast::FWiden, _) | IrOp::Bin(Bin::Add | Bin::Sub, ..) | IrOp::Load { .. }
+                )
                 | (IrOp::Cast(Cast::FCut, _), IrOp::Store { .. })
-                | (IrOp::Load { .. }, IrOp::Bin(Bin::Add, ..))
-                | (IrOp::Bin(Bin::Shl, ..), IrOp::Bin(Bin::Add, ..))
-                | (IrOp::Bin(Bin::Rotr, ..), IrOp::Bin(Bin::And, ..))
+                | (IrOp::Store { .. }, IrOp::Store { .. })
+                | (IrOp::Check { ask: Ask::Address, .. }, IrOp::Check { ask: Ask::Tables, .. } | IrOp::Load { .. })
+                | (IrOp::Cmp(Cmp::Eq | Cmp::Ne, ..), IrOp::Guard { .. })
                 | (IrOp::Tick(_), IrOp::Poll { .. })
         )
     }
@@ -2403,6 +3903,14 @@ impl<'a> Lowerer<'a> {
         term: &Term,
     ) -> bool {
         if !self.is_single_use(v) {
+            return false;
+        }
+        if matches!(self.scratch.locs[v.0 as usize], VLoc::VReg(s) if s < self.setup.shadow_count) {
+            return false;
+        }
+        if let IrOp::Get(r) = self.f.inst(v).op
+            && self.setup.reg_shadow[r.0 as usize].is_some()
+        {
             return false;
         }
         match next_v {
@@ -2435,10 +3943,22 @@ impl<'a> Lowerer<'a> {
                     {
                         let s0 = &self.setup.setup.guest.spaces[0];
                         let is_fast = known == Known::Fast || (s0.open() && s0.protect.is_none() && s0.dirty.is_none());
+                        let is_dirty_unm = known == Known::Address
+                            && self.setup.space0_unmasked_32
+                            && !s0.guarded
+                            && s0.protect.is_none()
+                            && s0.dirty.is_some_and(|d| d.shift >= 3);
+                        let is_unm_chk = self.setup.space0_unmasked_32
+                            && !s0.guarded
+                            && s0.unaligned
+                            && s0.protect.is_none_or(|p| p.shift >= 3)
+                            && s0.dirty.is_none_or(|d| d.shift >= 3);
                         let is_mask_chk = self.setup.space0_masked_32 && s0.open() && !s0.guarded;
                         let bl = self.scratch.locs[base.0 as usize];
-                        if is_fast {
+                        if is_fast || is_dirty_unm {
                             matches!(bl, VLoc::VReg(_) | VLoc::Pin0 | VLoc::Pin1)
+                        } else if is_unm_chk {
+                            matches!(bl, VLoc::VReg(_) | VLoc::Pin0)
                         } else {
                             is_mask_chk && matches!(bl, VLoc::VReg(_))
                         }
@@ -2472,6 +3992,14 @@ impl<'a> Lowerer<'a> {
         if !self.is_single_use(v) {
             return false;
         }
+        if matches!(self.scratch.locs[v.0 as usize], VLoc::VReg(s) if s < self.setup.shadow_count) {
+            return false;
+        }
+        if let IrOp::Get(r) = self.f.inst(v).op
+            && self.setup.reg_shadow[r.0 as usize].is_some()
+        {
+            return false;
+        }
         let Some(nv) = next_v else { return false };
         if let IrOp::Store { acc, base, value, known, .. } = self.f.inst(nv).op
             && value == v
@@ -2482,16 +4010,29 @@ impl<'a> Lowerer<'a> {
         {
             let s0 = &self.setup.setup.guest.spaces[0];
             let is_fast = known == Known::Fast || (s0.open() && s0.protect.is_none() && s0.dirty.is_none());
-            if !is_fast {
-                return false;
-            }
+            let is_dirty_unm = known == Known::Address
+                && self.setup.space0_unmasked_32
+                && !s0.guarded
+                && s0.protect.is_none()
+                && s0.dirty.is_some_and(|d| d.shift >= 3);
+            let is_unm_chk = self.setup.space0_unmasked_32
+                && !s0.guarded
+                && s0.unaligned
+                && s0.protect.is_none_or(|p| p.shift >= 3)
+                && s0.dirty.is_none_or(|d| d.shift >= 3);
             let bl = self.scratch.locs[base.0 as usize];
-            return matches!(
-                (self.setup.space0_masked_32, acc.bytes, bl),
-                (false, 4 | 8, VLoc::VReg(_) | VLoc::Pin0)
-                    | (true, 4, VLoc::VReg(_))
-                    | (true, 8, VLoc::VReg(_) | VLoc::Pin0)
-            );
+            if is_fast {
+                return matches!(
+                    (self.setup.space0_masked_32, acc.bytes, bl),
+                    (false, 4 | 8, VLoc::VReg(_) | VLoc::Pin0)
+                        | (true, 4, VLoc::VReg(_))
+                        | (true, 8, VLoc::VReg(_) | VLoc::Pin0)
+                );
+            }
+            if is_dirty_unm || is_unm_chk {
+                return matches!(bl, VLoc::VReg(_));
+            }
+            return false;
         }
         false
     }
@@ -2745,6 +4286,14 @@ impl<'a> Lowerer<'a> {
                 // Zero instructions! Consumers read pin0/pin1 directly from CPU register!
             }
             VLoc::VReg(dst) => {
+                if let Some(s) = self.setup.reg_shadow[r.0 as usize] {
+                    if dst == s {
+                        // Zero instructions! Consumers read shadowed guest register directly in vregs[s]!
+                        return;
+                    }
+                    self.push_op(enc(Op::MovVToV, dst, s, 0));
+                    return;
+                }
                 let pin = self.setup.tuning.pinned;
                 if pin[0] == Some(r) {
                     if to_acc_i {
@@ -2800,15 +4349,32 @@ impl<'a> Lowerer<'a> {
     }
 
     fn emit_sync(&mut self, exit: Snap) {
+        self.emit_sync_deferred(exit, false, false, false, false);
+    }
+
+    /// Emits sync register writes. Can optionally defer one trailing `Pin` update, `Put32_2`, `Put32Imm`,
+    /// `Mov1`/`Mov2`, or `Const32` so the caller can fuse it into `Jmp`, `LinkDirect`, or `LinkDirectTbl`.
+    fn emit_sync_deferred(
+        &mut self,
+        exit: Snap,
+        defer_pin: bool,
+        defer_put32_2: bool,
+        defer_link_tail: bool,
+        defer_jmp_mov: bool,
+    ) -> DeferredSync {
         let map = self.f.snap(exit).1;
         if map.is_empty() {
-            return;
+            return DeferredSync::None;
         }
         let pin = self.setup.tuning.pinned;
         let guest = &self.setup.setup.guest;
 
-        // Split into non-pinned writes (emitted first, reading old pin0/pin1 safely) and pinned register updates (emitted last).
+        let mut shadow_reg_moves: Vec<(u8, u8)> = Vec::new();
+        let mut shadow_pin_writes: Vec<(u8, u8)> = Vec::new(); // (dst_slot, pin_idx 0|1)
+        let mut shadow_const32: Vec<(u8, u32)> = Vec::new();
+        let mut shadow_const64: Vec<(u8, u64)> = Vec::new();
         let mut put32_buf: Vec<(u8, u16)> = Vec::new();
+        let mut put32_imm_buf: Vec<(u16, u32)> = Vec::new();
         let mut put64_buf: Vec<(u8, u16)> = Vec::new();
         let mut pin_updates: [Option<(Type, VLoc)>; 2] = [None; 2];
 
@@ -2824,6 +4390,31 @@ impl<'a> Lowerer<'a> {
             if pin[1] == Some(r) {
                 if loc != VLoc::Pin1 {
                     pin_updates[1] = Some((d.ty, loc));
+                }
+                continue;
+            }
+            if let Some(s) = self.setup.reg_shadow[r.0 as usize] {
+                match loc {
+                    VLoc::VReg(src) => {
+                        if src != s {
+                            shadow_reg_moves.push((s, src));
+                        }
+                    }
+                    VLoc::Pin0 => shadow_pin_writes.push((s, 0)),
+                    VLoc::Pin1 => shadow_pin_writes.push((s, 1)),
+                    VLoc::Const(c) => {
+                        let val = match d.ty {
+                            Type::I1 => c & 1,
+                            Type::I32 => u64::from(c as u32),
+                            _ => c,
+                        };
+                        if val <= u32::MAX as u64 {
+                            shadow_const32.push((s, val as u32));
+                        } else {
+                            shadow_const64.push((s, val));
+                        }
+                    }
+                    _ => unreachable!("unexpected shadowed sync {d:?} <- {loc:?}"),
                 }
                 continue;
             }
@@ -2850,20 +4441,30 @@ impl<'a> Lowerer<'a> {
                 }
                 (Type::I64, VLoc::VReg(s)) if d.offset <= u16::MAX as u32 => {
                     put64_buf.push((s, d.offset as u16));
-                    if put64_buf.len() == 4 {
+                    if put64_buf.len() == 8 {
                         self.push_op(enc_abcd(
-                            Op::Put64_4,
+                            Op::Put64_8,
                             put64_buf[0].0,
                             put64_buf[1].0,
                             put64_buf[2].0,
                             put64_buf[3].0,
                             0,
                         ));
-                        let offs = u64::from(put64_buf[0].1)
+                        let vs = u64::from(put64_buf[4].0)
+                            | (u64::from(put64_buf[5].0) << 8)
+                            | (u64::from(put64_buf[6].0) << 16)
+                            | (u64::from(put64_buf[7].0) << 24);
+                        let o0 = u64::from(put64_buf[0].1)
                             | (u64::from(put64_buf[1].1) << 16)
                             | (u64::from(put64_buf[2].1) << 32)
                             | (u64::from(put64_buf[3].1) << 48);
-                        self.code.push(offs);
+                        let o1 = u64::from(put64_buf[4].1)
+                            | (u64::from(put64_buf[5].1) << 16)
+                            | (u64::from(put64_buf[6].1) << 32)
+                            | (u64::from(put64_buf[7].1) << 48);
+                        self.code.push(vs);
+                        self.code.push(o0);
+                        self.code.push(o1);
                         put64_buf.clear();
                     }
                 }
@@ -2881,6 +4482,14 @@ impl<'a> Lowerer<'a> {
                     self.push_op(enc(Op::Put1A, 0, 0, d.offset));
                     self.live_acc_i = None;
                 }
+                (Type::I32, VLoc::Const(c)) if d.offset <= u16::MAX as u32 => {
+                    put32_imm_buf.push((d.offset as u16, c as u32));
+                    if put32_imm_buf.len() == 2 {
+                        self.push_op(enc_lohi(Op::Put32Imm2, 0, 0, put32_imm_buf[0].0, put32_imm_buf[1].0));
+                        self.code.push(u64::from(put32_imm_buf[0].1) | (u64::from(put32_imm_buf[1].1) << 32));
+                        put32_imm_buf.clear();
+                    }
+                }
                 (Type::I32, VLoc::Const(c)) => {
                     self.push_op(enc(Op::Put32Imm, 0, 0, d.offset));
                     self.code.push(c as u32 as u64);
@@ -2889,11 +4498,16 @@ impl<'a> Lowerer<'a> {
                     self.push_op(enc(Op::Put64Imm, 0, 0, d.offset));
                     self.code.push(c);
                 }
+                (Type::I32, VLoc::Pin0) => {
+                    self.push_op(enc(Op::Put32P0, 0, 0, d.offset));
+                }
+                (Type::I32, VLoc::Pin1) => {
+                    self.push_op(enc(Op::Put32P1, 0, 0, d.offset));
+                }
                 (ty, VLoc::Pin0) => {
                     self.push_op(enc(Op::MovP0ToA, 0, 0, 0));
                     let op = match ty {
                         Type::I1 => Op::Put1A,
-                        Type::I32 => Op::Put32A,
                         _ => Op::Put64A,
                     };
                     self.push_op(enc(op, 0, 0, d.offset));
@@ -2903,7 +4517,6 @@ impl<'a> Lowerer<'a> {
                     self.push_op(enc(Op::MovP1ToA, 0, 0, 0));
                     let op = match ty {
                         Type::I1 => Op::Put1A,
-                        Type::I32 => Op::Put32A,
                         _ => Op::Put64A,
                     };
                     self.push_op(enc(op, 0, 0, d.offset));
@@ -2919,22 +4532,49 @@ impl<'a> Lowerer<'a> {
                 _ => unreachable!("unexpected sync entry {d:?} <- {loc:?}"),
             }
         }
-        let mut pi = 0;
-        while pi + 2 <= put32_buf.len() {
-            self.push_op(enc_lohi(
-                Op::Put32_2,
-                put32_buf[pi].0,
-                put32_buf[pi + 1].0,
-                put32_buf[pi].1,
-                put32_buf[pi + 1].1,
-            ));
-            pi += 2;
+
+        // If any pin update reads a shadowed vreg slot that is about to be overwritten, stash it in SCRATCH_S1/S2!
+        let scratch_pins = [SCRATCH_S1, SCRATCH_S2];
+        for i in 0..2 {
+            if let Some((ty, VLoc::VReg(src))) = pin_updates[i] {
+                let clobbered = shadow_reg_moves.iter().any(|&(d, _)| d == src)
+                    || shadow_pin_writes.iter().any(|&(d, _)| d == src)
+                    || shadow_const32.iter().any(|&(d, _)| d == src)
+                    || shadow_const64.iter().any(|&(d, _)| d == src);
+                if clobbered {
+                    self.push_op(enc(Op::MovVToV, scratch_pins[i], src, 0));
+                    pin_updates[i] = Some((ty, VLoc::VReg(scratch_pins[i])));
+                }
+            }
         }
-        if pi < put32_buf.len() {
-            self.push_op(enc(Op::Put32V, put32_buf[pi].0, 0, u32::from(put32_buf[pi].1)));
-        }
+
+        let no_pins = pin_updates[0].is_none() && pin_updates[1].is_none();
+        let mut deferred = DeferredSync::None;
+
+        // Flush leftover non-shadowed put64_buf / put32_buf / put32_imm_buf.
         let mut p6 = 0;
-        while p6 + 2 <= put64_buf.len() {
+        if put64_buf.len() >= 4 {
+            self.push_op(enc_abcd(Op::Put64_4, put64_buf[0].0, put64_buf[1].0, put64_buf[2].0, put64_buf[3].0, 0));
+            let offs = u64::from(put64_buf[0].1)
+                | (u64::from(put64_buf[1].1) << 16)
+                | (u64::from(put64_buf[2].1) << 32)
+                | (u64::from(put64_buf[3].1) << 48);
+            self.code.push(offs);
+            p6 = 4;
+        }
+        let rem64 = put64_buf.len() - p6;
+        if rem64 == 3 {
+            self.push_op(enc_abcd(
+                Op::Put64_3,
+                put64_buf[p6].0,
+                put64_buf[p6 + 1].0,
+                put64_buf[p6 + 2].0,
+                0,
+                put64_buf[p6].1,
+            ));
+            self.code.push(u64::from(put64_buf[p6 + 1].1) | (u64::from(put64_buf[p6 + 2].1) << 16));
+            p6 += 3;
+        } else if rem64 == 2 {
             self.push_op(enc_lohi(
                 Op::Put64_2,
                 put64_buf[p6].0,
@@ -2944,8 +4584,154 @@ impl<'a> Lowerer<'a> {
             ));
             p6 += 2;
         }
-        if p6 < put64_buf.len() {
-            self.push_op(enc(Op::Put64V, put64_buf[p6].0, 0, u32::from(put64_buf[p6].1)));
+        let mut leftover64 = if p6 < put64_buf.len() { Some(put64_buf[p6]) } else { None };
+        let mut leftover_imm = put32_imm_buf.pop();
+
+        let no_shadow_writes = shadow_reg_moves.is_empty()
+            && shadow_pin_writes.is_empty()
+            && shadow_const32.is_empty()
+            && shadow_const64.is_empty();
+
+        if put32_buf.len() == 3 {
+            self.push_op(enc_abcd(Op::Put32_3, put32_buf[0].0, put32_buf[1].0, put32_buf[2].0, 0, put32_buf[0].1));
+            self.code.push(u64::from(put32_buf[1].1) | (u64::from(put32_buf[2].1) << 16));
+        } else if put32_buf.len() == 2 {
+            if defer_put32_2 && no_pins && no_shadow_writes && leftover64.is_none() && leftover_imm.is_none() {
+                deferred = DeferredSync::Put32_2(put32_buf[0].0, put32_buf[0].1, put32_buf[1].0, put32_buf[1].1);
+            } else {
+                self.push_op(enc_lohi(Op::Put32_2, put32_buf[0].0, put32_buf[1].0, put32_buf[0].1, put32_buf[1].1));
+            }
+        } else if put32_buf.len() == 1 {
+            let (s32, o32) = put32_buf[0];
+            if let Some((o_imm, imm)) = leftover_imm.take() {
+                self.push_op(enc_lohi(Op::Put32ImmAndV, s32, 0, o32, o_imm));
+                self.code.push(u64::from(imm));
+            } else if let Some((s64, o64)) = leftover64.take() {
+                self.push_op(enc_lohi(Op::Put32And64V, s32, s64, o32, o64));
+            } else {
+                self.push_op(enc(Op::Put32V, s32, 0, u32::from(o32)));
+            }
+        }
+
+        if let Some((s64, o64)) = leftover64 {
+            self.push_op(enc(Op::Put64V, s64, 0, u32::from(o64)));
+        }
+        if let Some((o_imm, imm)) = leftover_imm {
+            if defer_link_tail && no_pins && no_shadow_writes && matches!(deferred, DeferredSync::None) {
+                deferred = DeferredSync::Put32Imm(u32::from(o_imm), imm);
+            } else {
+                self.push_op(enc(Op::Put32Imm, 0, 0, u32::from(o_imm)));
+                self.code.push(u64::from(imm));
+            }
+        }
+
+        // Sequentialize parallel shadowed-register moves safely (breaking cycles via SCRATCH_S0).
+        let mut emitted_moves: Vec<(u8, u8)> = Vec::new();
+        while !shadow_reg_moves.is_empty() {
+            if let Some(pos) =
+                shadow_reg_moves.iter().position(|&(d, _)| !shadow_reg_moves.iter().any(|&(_, s)| s == d))
+            {
+                emitted_moves.push(shadow_reg_moves.swap_remove(pos));
+            } else {
+                let (_, s) = shadow_reg_moves[0];
+                emitted_moves.push((SCRATCH_S0, s));
+                for m in &mut shadow_reg_moves {
+                    if m.1 == s {
+                        m.1 = SCRATCH_S0;
+                    }
+                }
+            }
+        }
+        let no_after_moves = no_pins
+            && shadow_pin_writes.is_empty()
+            && shadow_const32.is_empty()
+            && shadow_const64.is_empty()
+            && matches!(deferred, DeferredSync::None);
+        let mut mi = 0;
+        let mov_end = if no_after_moves && !emitted_moves.is_empty() {
+            if defer_jmp_mov {
+                emitted_moves.len().saturating_sub(if emitted_moves.len() % 4 == 2 || emitted_moves.len() == 2 {
+                    2
+                } else {
+                    1
+                })
+            } else if defer_link_tail {
+                emitted_moves.len() - 1
+            } else {
+                emitted_moves.len()
+            }
+        } else {
+            emitted_moves.len()
+        };
+        while mi + 4 <= mov_end {
+            let (d0, s0) = emitted_moves[mi];
+            let (d1, s1) = emitted_moves[mi + 1];
+            let (d2, s2) = emitted_moves[mi + 2];
+            let (d3, s3) = emitted_moves[mi + 3];
+            let hi = u16::from(d2) | (u16::from(s2) << 8);
+            self.push_op(enc_abcd(Op::Mov4Vv, d0, s0, d1, s1, hi));
+            self.code.push(u64::from(d3) | (u64::from(s3) << 8));
+            mi += 4;
+        }
+        if mov_end - mi == 3 {
+            let (d0, s0) = emitted_moves[mi];
+            let (d1, s1) = emitted_moves[mi + 1];
+            let (d2, s2) = emitted_moves[mi + 2];
+            let hi = u16::from(d2) | (u16::from(s2) << 8);
+            self.push_op(enc_abcd(Op::Mov3Vv, d0, s0, d1, s1, hi));
+            mi += 3;
+        } else if mov_end - mi == 2 {
+            let (d0, s0) = emitted_moves[mi];
+            let (d1, s1) = emitted_moves[mi + 1];
+            self.push_op(enc_abcd(Op::Mov2Vv, d0, s0, d1, s1, 0));
+            mi += 2;
+        } else if mov_end - mi == 1 {
+            let (d0, s0) = emitted_moves[mi];
+            self.push_op(enc(Op::MovVToV, d0, s0, 0));
+            mi += 1;
+        }
+        if mi < emitted_moves.len() {
+            if emitted_moves.len() - mi == 2 {
+                let (d0, s0) = emitted_moves[mi];
+                let (d1, s1) = emitted_moves[mi + 1];
+                deferred = DeferredSync::Mov2(d0, s0, d1, s1);
+            } else {
+                let (d0, s0) = emitted_moves[mi];
+                deferred = DeferredSync::Mov1(d0, s0);
+            }
+        }
+
+        // Write pin0/pin1 into shadowed regs BEFORE updating pin0/pin1!
+        for (dst, pidx) in shadow_pin_writes {
+            self.push_op(enc(if pidx == 0 { Op::MovP0ToV } else { Op::MovP1ToV }, dst, 0, 0));
+        }
+
+        // Write 64-bit constants to shadowed regs.
+        for (dst, val) in shadow_const64 {
+            self.push_op(enc(Op::Const64ToV, dst, 0, 0));
+            self.code.push(val);
+        }
+
+        // Batch 32-bit constants to shadowed regs (Const32ToV2, or defer trailing one into LinkDirect!).
+        let can_defer_c32 = defer_link_tail && no_pins && matches!(deferred, DeferredSync::None);
+        let c32_tail = if can_defer_c32 && shadow_const32.len() % 2 == 1 { shadow_const32.pop() } else { None };
+        let mut ci = 0;
+        while ci + 2 <= shadow_const32.len() {
+            let (d0, v0) = shadow_const32[ci];
+            let (d1, v1) = shadow_const32[ci + 1];
+            self.push_op(enc(Op::Const32ToV2, d0, d1, 0));
+            self.code.push(u64::from(v0) | (u64::from(v1) << 32));
+            ci += 2;
+        }
+        if ci < shadow_const32.len() {
+            let (d0, v0) = shadow_const32[ci];
+            self.push_op(enc(Op::Const32ToV, d0, 0, v0));
+        }
+        if let Some((d0, v0)) = c32_tail {
+            deferred = DeferredSync::Const32(d0, v0);
+        }
+        if !no_shadow_writes {
+            self.live_acc_i = None;
         }
 
         // Apply pinned register updates (handling simultaneous pin0 <-> pin1 swap safely!).
@@ -2956,7 +4742,18 @@ impl<'a> Lowerer<'a> {
             self.push_op(enc(Op::MovVToP0, 0, SCRATCH_S0, 0));
             self.push_op(enc(Op::MovAToP1, 0, 0, 0));
             self.live_acc_i = None;
-            return;
+            return DeferredSync::None;
+        }
+        if let [Some((_, VLoc::VReg(s0))), Some((_, VLoc::VReg(s1)))] = pin_updates {
+            self.push_op(enc(Op::MovVToP0P1, s0, s1, 0));
+            return DeferredSync::None;
+        }
+        if defer_pin {
+            match pin_updates {
+                [Some((_, VLoc::VReg(s))), None] => return DeferredSync::Pin(0, s),
+                [None, Some((_, VLoc::VReg(s)))] => return DeferredSync::Pin(1, s),
+                _ => {}
+            }
         }
         // Order so if pin1 reads pin0, pin1 is updated first (and vice versa).
         let order = if matches!(pin_updates[1], Some((_, VLoc::Pin0))) { [1usize, 0] } else { [0usize, 1] };
@@ -2990,6 +4787,7 @@ impl<'a> Lowerer<'a> {
                 _ => unreachable!(),
             }
         }
+        deferred
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3460,6 +5258,48 @@ impl<'a> Lowerer<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn add_load_cold_exit(
+        &mut self,
+        v: Value,
+        acc: Access,
+        base: Value,
+        offset: i32,
+        known: Known,
+        exit: Snap,
+    ) -> usize {
+        let s = &self.setup.setup.guest.spaces[acc.space.0 as usize];
+        let ty = self.f.inst(v).ty.unwrap();
+        let why = if acc.bytes == 16 {
+            Why::Guard
+        } else if s.guarded && known != Known::Nothing && self.setup.quick.leave_on_fault {
+            Why::Fault
+        } else {
+            Why::Slow(acc)
+        };
+        let cold_idx = self.add_cold_exit(why, exit);
+        let (bk, bs) = self.cold_loc(base);
+        let (dst_loc_kind, dst_slot) = if ty == Type::V128 {
+            (LOC_VEC, u16::from(self.vec_dst(v)))
+        } else {
+            (LOC_VREG, u16::from(self.vreg_dst(v)))
+        };
+        let c = &mut self.cold[cold_idx];
+        c.space_id = acc.space.0;
+        c.bytes = acc.bytes;
+        c.big = u8::from(acc.big);
+        c.signed_ext = u8::from(acc.signed);
+        c.dst_ty = Self::ty_code(ty);
+        c.dst_loc_kind = dst_loc_kind;
+        c.dst_slot = dst_slot;
+        c.base_loc_kind = bk;
+        c.base_slot = bs;
+        c.offset = offset;
+        c.known = known as u8;
+        c.is_fault_exit = u8::from(why == Why::Fault);
+        cold_idx
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_load(
         &mut self,
         v: Value,
@@ -3473,7 +5313,7 @@ impl<'a> Lowerer<'a> {
         to_acc_f: bool,
     ) {
         let s = &self.setup.setup.guest.spaces[acc.space.0 as usize];
-        let is_fast = known == Known::Fast || (s.open() || s.flat());
+        let is_fast = known == Known::Fast || (known == Known::Address && !s.guarded) || (s.open() || s.flat());
 
         if is_fast && acc.space.0 == 0 && acc.bytes <= 8 {
             let dst = self.vreg_dst(v);
@@ -3514,6 +5354,11 @@ impl<'a> Lowerer<'a> {
                         self.live_acc_f = Some(v);
                         return;
                     }
+                }
+                if acc.bytes == 8 && acc.big && bl == VLoc::Pin0 {
+                    self.push_op(enc(Op::Ld64beP0V, dst, 0, offset as u32));
+                    self.live_acc_i = Some(v);
+                    return;
                 }
                 if acc.bytes == 4 && acc.big {
                     if bl == VLoc::Pin0 {
@@ -3641,36 +5486,100 @@ impl<'a> Lowerer<'a> {
         }
 
         // General / checked / slow / vector load.
-        let why = if acc.bytes == 16 {
-            Why::Guard
-        } else if s.guarded && known != Known::Nothing && self.setup.quick.leave_on_fault {
-            Why::Fault
-        } else {
-            Why::Slow(acc)
-        };
-        let cold_idx = self.add_cold_exit(why, exit);
-        let (bk, bs) = self.cold_loc(base);
-        let (dst_loc_kind, dst_slot) = if ty == Type::V128 {
-            (LOC_VEC, u16::from(self.vec_dst(v)))
-        } else {
-            (LOC_VREG, u16::from(self.vreg_dst(v)))
-        };
-        let c = &mut self.cold[cold_idx];
-        c.space_id = acc.space.0;
-        c.bytes = acc.bytes;
-        c.big = u8::from(acc.big);
-        c.signed_ext = u8::from(acc.signed);
-        c.dst_ty = Self::ty_code(ty);
-        c.dst_loc_kind = dst_loc_kind;
-        c.dst_slot = dst_slot;
-        c.base_loc_kind = bk;
-        c.base_slot = bs;
-        c.offset = offset;
-        c.known = known as u8;
-        c.is_fault_exit = u8::from(why == Why::Fault);
+        let cold_idx = self.add_load_cold_exit(v, acc, base, offset, known, exit);
 
-        // Inline preserve_none checked loads for Space 0 (HostWords or masked 32-bit): zero C call on fast path!
+        // Inline preserve_none checked loads for Space 0 (unmasked 32-bit, HostWords, or masked 32-bit): zero C call on fast path!
         if acc.space.0 == 0 && !s.guarded && acc.bytes <= 8 && ty != Type::V128 {
+            if self.setup.space0_unmasked_32 && s.unaligned && (ty == Type::I32 || !acc.signed || acc.bytes == 8) {
+                let bl = self.scratch.locs[base.0 as usize];
+                if to_acc_f && acc.big && matches!(acc.bytes, 4 | 8) && matches!(bl, VLoc::VReg(_)) {
+                    let sb = self.vreg_dst(base);
+                    let iop = if acc.bytes == 8 { Op::Ld64beChkF } else { Op::Ld32beChkF };
+                    self.cold[cold_idx].dst_loc_kind = LOC_ACC_F;
+                    self.cold[cold_idx].dst_slot = 0;
+                    self.push_op(enc(iop, 0, sb, offset as u32));
+                    let p = self.code.len();
+                    self.code.push(0);
+                    self.cold_patches.push((p, cold_idx));
+                    self.live_acc_f = Some(v);
+                    return;
+                }
+                if acc.bytes == 4 && acc.big && (ty == Type::I32 || !acc.signed) {
+                    if bl == VLoc::Pin0 {
+                        let dst = self.vreg_dst(v);
+                        let iop = if to_acc_i {
+                            self.cold[cold_idx].dst_loc_kind = LOC_ACC_I;
+                            self.cold[cold_idx].dst_slot = 0;
+                            Op::Ld32beChkP0ToA
+                        } else {
+                            Op::Ld32beChkP0
+                        };
+                        self.push_op(enc(iop, dst, 0, offset as u32));
+                        let p = self.code.len();
+                        self.code.push(0);
+                        self.cold_patches.push((p, cold_idx));
+                        self.live_acc_i = Some(v);
+                        return;
+                    }
+                    if bl == VLoc::Pin1 {
+                        let dst = self.vreg_dst(v);
+                        let iop = if to_acc_i {
+                            self.cold[cold_idx].dst_loc_kind = LOC_ACC_I;
+                            self.cold[cold_idx].dst_slot = 0;
+                            Op::Ld32beChkP1ToA
+                        } else {
+                            Op::Ld32beChkP1
+                        };
+                        self.push_op(enc(iop, dst, 0, offset as u32));
+                        let p = self.code.len();
+                        self.code.push(0);
+                        self.cold_patches.push((p, cold_idx));
+                        self.live_acc_i = Some(v);
+                        return;
+                    }
+                    if self.live_acc_i == Some(base) && !to_acc_i {
+                        let dst = self.vreg_dst(v);
+                        self.cold[cold_idx].base_loc_kind = LOC_ACC_I;
+                        self.cold[cold_idx].base_slot = 0;
+                        self.push_op(enc(Op::Ld32beChkA, dst, 0, offset as u32));
+                        let p = self.code.len();
+                        self.code.push(0);
+                        self.cold_patches.push((p, cold_idx));
+                        self.live_acc_i = Some(v);
+                        return;
+                    }
+                    if to_acc_i && matches!(bl, VLoc::VReg(_)) {
+                        let sb = self.vreg_dst(base);
+                        self.cold[cold_idx].dst_loc_kind = LOC_ACC_I;
+                        self.cold[cold_idx].dst_slot = 0;
+                        self.push_op(enc(Op::Ld32beChkToA, 0, sb, offset as u32));
+                        let p = self.code.len();
+                        self.code.push(0);
+                        self.cold_patches.push((p, cold_idx));
+                        self.live_acc_i = Some(v);
+                        return;
+                    }
+                }
+                let iop = match (acc.bytes, acc.big, acc.signed) {
+                    (1, _, false) => Some(Op::Ld8uChk),
+                    (1, _, true) if ty == Type::I32 => Some(Op::Ld8sChk),
+                    (2, true, false) => Some(Op::Ld16beUChk),
+                    (2, true, true) if ty == Type::I32 => Some(Op::Ld16beSChk),
+                    (4, true, _) if ty == Type::I32 || !acc.signed => Some(Op::Ld32beChk),
+                    (8, true, _) => Some(Op::Ld64beChk),
+                    _ => None,
+                };
+                if let Some(iop) = iop {
+                    let dst = self.vreg_dst(v);
+                    let sb = self.ensure_vreg(base, SCRATCH_S0);
+                    self.push_op(enc(iop, dst, sb, offset as u32));
+                    let p = self.code.len();
+                    self.code.push(0);
+                    self.cold_patches.push((p, cold_idx));
+                    self.live_acc_i = Some(v);
+                    return;
+                }
+            }
             if self.setup.space0_hw_biased && s.addr == Type::I64 && !s.unaligned {
                 let iop = match (acc.bytes, acc.big, acc.signed, ty) {
                     (1, _, false, _) => Some(Op::Ld8uHwChk),
@@ -3759,8 +5668,17 @@ impl<'a> Lowerer<'a> {
                         return;
                     }
                 }
+                if acc.bytes == 8 && acc.big && bl == VLoc::Pin0 {
+                    let sv = self.ensure_vreg(value, SCRATCH_S1);
+                    self.push_op(enc(Op::St64beP0V, sv, 0, offset as u32));
+                    return;
+                }
                 if acc.bytes == 4 && acc.big {
                     if bl == VLoc::Pin0 {
+                        if vl == VLoc::Pin0 {
+                            self.push_op(enc(Op::FusedSt32beP0P0, 0, 0, offset as u32));
+                            return;
+                        }
                         if vl == VLoc::Pin1 {
                             self.push_op(enc(Op::St32beP0P1, 0, 0, offset as u32));
                             return;
@@ -3880,8 +5798,70 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        // Inline preserve_none checked fast stores for Space 0 (open masked or HostWords):
-        // handles 99.99% fast path (protect check + dirty mark + store) with ZERO C call!
+        // 1-word Known::Address dirty stores for unmasked 32-bit Space 0 (no protect, dirty.shift >= 3):
+        // Address check already passed via preceding Check, so zero ColdExit and zero branches!
+        if known == Known::Address
+            && acc.space.0 == 0
+            && self.setup.space0_unmasked_32
+            && !s.guarded
+            && s.protect.is_none()
+            && s.dirty.is_some_and(|d| d.shift >= 3)
+            && acc.bytes <= 8
+            && (acc.bytes == 1 || acc.big)
+        {
+            let bl = self.scratch.locs[base.0 as usize];
+            if self.live_acc_f == Some(value) && matches!(acc.bytes, 4 | 8) && matches!(bl, VLoc::VReg(_)) {
+                let iop = if acc.bytes == 8 { Op::St64beDirtyVF } else { Op::St32beDirtyVF };
+                self.push_op(enc(iop, 0, self.vreg_dst(base), offset as u32));
+                return;
+            }
+            if acc.bytes == 4 {
+                if bl == VLoc::Pin0 {
+                    if self.live_acc_i == Some(value) {
+                        self.push_op(enc(Op::St32beDirtyP0A, 0, 0, offset as u32));
+                        return;
+                    }
+                    let sv = self.ensure_vreg(value, SCRATCH_S1);
+                    self.push_op(enc(Op::St32beDirtyP0V, sv, 0, offset as u32));
+                    return;
+                }
+                if bl == VLoc::Pin1 {
+                    if self.live_acc_i == Some(value) {
+                        self.push_op(enc(Op::St32beDirtyP1A, 0, 0, offset as u32));
+                        return;
+                    }
+                    let sv = self.ensure_vreg(value, SCRATCH_S1);
+                    self.push_op(enc(Op::St32beDirtyP1V, sv, 0, offset as u32));
+                    return;
+                }
+                if self.live_acc_i == Some(value) && matches!(bl, VLoc::VReg(_)) {
+                    self.push_op(enc(Op::St32beDirtyVA, 0, self.vreg_dst(base), offset as u32));
+                    return;
+                }
+            }
+            let sb = self.ensure_vreg(base, SCRATCH_S0);
+            let sv = self.ensure_vreg(value, SCRATCH_S1);
+            let iop = match acc.bytes {
+                1 => Op::St8DirtyVV,
+                2 => Op::St16beDirtyVV,
+                4 => Op::St32beDirtyVV,
+                8 => Op::St64beDirtyVV,
+                _ => unreachable!(),
+            };
+            self.push_op(enc(iop, sv, sb, offset as u32));
+            return;
+        }
+
+        // Inline preserve_none checked fast stores for Space 0 (unmasked 32-bit, open masked, or HostWords):
+        // handles 99.99% fast path (check + protect + dirty + store) with ZERO C call!
+        let use_unm_chk = acc.space.0 == 0
+            && self.setup.space0_unmasked_32
+            && !s.guarded
+            && s.unaligned
+            && s.protect.is_none_or(|p| p.shift >= 3)
+            && s.dirty.is_none_or(|d| d.shift >= 3)
+            && acc.bytes <= 8
+            && (acc.bytes == 1 || acc.big);
         let use_mask_chk = acc.space.0 == 0
             && self.setup.space0_masked_32
             && s.open()
@@ -3918,6 +5898,72 @@ impl<'a> Lowerer<'a> {
         c.offset = offset;
         c.known = known as u8;
         c.is_fault_exit = u8::from(why == Why::Fault);
+
+        if use_unm_chk {
+            let bl = self.scratch.locs[base.0 as usize];
+            if self.live_acc_f == Some(value) && matches!(acc.bytes, 4 | 8) && matches!(bl, VLoc::VReg(_)) {
+                let sb = self.vreg_dst(base);
+                self.cold[cold_idx].val_loc_kind = LOC_ACC_F;
+                self.cold[cold_idx].val_slot = 0;
+                let iop = if acc.bytes == 8 { Op::St64beChkF } else { Op::St32beChkF };
+                self.push_op(enc(iop, 0, sb, offset as u32));
+                let p = self.code.len();
+                self.code.push(0);
+                self.cold_patches.push((p, cold_idx));
+                return;
+            }
+            if acc.bytes == 4 {
+                if bl == VLoc::Pin0 {
+                    if self.live_acc_i == Some(value) {
+                        self.cold[cold_idx].val_loc_kind = LOC_ACC_I;
+                        self.cold[cold_idx].val_slot = 0;
+                        self.push_op(enc(Op::St32beChkP0A, 0, 0, offset as u32));
+                        let p = self.code.len();
+                        self.code.push(0);
+                        self.cold_patches.push((p, cold_idx));
+                        return;
+                    }
+                    let sv = self.ensure_vreg(value, SCRATCH_S1);
+                    self.push_op(enc(Op::St32beChkP0V, sv, 0, offset as u32));
+                    let p = self.code.len();
+                    self.code.push(0);
+                    self.cold_patches.push((p, cold_idx));
+                    return;
+                }
+                if bl == VLoc::Pin1 {
+                    let sv = self.ensure_vreg(value, SCRATCH_S1);
+                    self.push_op(enc(Op::St32beChkP1V, sv, 0, offset as u32));
+                    let p = self.code.len();
+                    self.code.push(0);
+                    self.cold_patches.push((p, cold_idx));
+                    return;
+                }
+                if self.live_acc_i == Some(value) && matches!(bl, VLoc::VReg(_)) {
+                    let sb = self.vreg_dst(base);
+                    self.cold[cold_idx].val_loc_kind = LOC_ACC_I;
+                    self.cold[cold_idx].val_slot = 0;
+                    self.push_op(enc(Op::St32beChkA, 0, sb, offset as u32));
+                    let p = self.code.len();
+                    self.code.push(0);
+                    self.cold_patches.push((p, cold_idx));
+                    return;
+                }
+            }
+            let sb = self.ensure_vreg(base, SCRATCH_S0);
+            let sv = self.ensure_vreg(value, SCRATCH_S1);
+            let iop = match acc.bytes {
+                1 => Op::St8Chk,
+                2 => Op::St16beChk,
+                4 => Op::St32beChk,
+                8 => Op::St64beChk,
+                _ => unreachable!(),
+            };
+            self.push_op(enc(iop, sv, sb, offset as u32));
+            let p = self.code.len();
+            self.code.push(0);
+            self.cold_patches.push((p, cold_idx));
+            return;
+        }
 
         if use_mask_chk {
             if acc.bytes == 4
@@ -3981,6 +6027,32 @@ impl<'a> Lowerer<'a> {
         // Fast inline Space 0 Address check (32-bit and 64-bit)!
         if space_id == 0 && ask == Ask::Address && matches!(sp.addr, Type::I32 | Type::I64) {
             let bl = self.scratch.locs[base.0 as usize];
+            let len64 = (i64::from(hi) - i64::from(lo)) as u64;
+            if sp.addr == Type::I32
+                && align == 1
+                && let Some(piece_size) = sp.piece()
+                && len64 > 0
+                && len64 <= piece_size
+            {
+                let lo_sub = (lo as u32).wrapping_sub(sp.check_value as u32);
+                let limit = (piece_size - len64) as u32;
+                if bl == VLoc::Pin0 {
+                    let stub = self.add_cold_stub(cold_idx);
+                    self.push_op(enc(Op::CheckAddr32FastP0, 0, 0, lo_sub));
+                    let w2_at = self.code.len();
+                    self.code.push(u64::from(limit));
+                    self.fixups.push(Fixup::Upper32(w2_at, Target::ColdStub(stub)));
+                    return;
+                }
+                if let VLoc::VReg(s) = bl {
+                    let stub = self.add_cold_stub(cold_idx);
+                    self.push_op(enc(Op::CheckAddr32FastV, s, 0, lo_sub));
+                    let w2_at = self.code.len();
+                    self.code.push(u64::from(limit));
+                    self.fixups.push(Fixup::Upper32(w2_at, Target::ColdStub(stub)));
+                    return;
+                }
+            }
             let a = match bl {
                 VLoc::Pin0 => Some(255u8),
                 VLoc::Pin1 => Some(254u8),
@@ -3989,7 +6061,7 @@ impl<'a> Lowerer<'a> {
             };
             if let Some(a) = a {
                 let stub = self.add_cold_stub(cold_idx);
-                let len = (i64::from(hi) - i64::from(lo)) as u32;
+                let len = len64 as u32;
                 let op = if sp.addr == Type::I64 { Op::CheckAddr64Fast } else { Op::CheckAddr32Fast };
                 self.push_op(enc(op, a, align - 1, lo as u32));
                 let w2_at = self.code.len();
@@ -4070,10 +6142,15 @@ impl<'a> Lowerer<'a> {
             return;
         }
 
-        if no_other && self.setup.setup.layout.counts && pending_tick <= 255 && scalar_seq.len() == 1 {
+        if no_other && scalar_seq.len() == 1 && (!self.setup.setup.layout.counts || pending_tick <= 255) {
             let (d0, s0) = scalar_seq[0];
-            let op =
-                if self.setup.setup.layout.stop.is_some() { Op::PollTickMov1Jmp } else { Op::PollTickMov1JmpNostop };
+            let op = if !self.setup.setup.layout.counts {
+                Op::PollUncountedMov1Jmp
+            } else if self.setup.setup.layout.stop.is_some() {
+                Op::PollTickMov1Jmp
+            } else {
+                Op::PollTickMov1JmpNostop
+            };
             let at = self.code.len();
             self.push_op(enc_abcd(op, pending_tick as u8, d0, s0, 0, 0));
             let w2 = self.code.len();
@@ -4083,11 +6160,16 @@ impl<'a> Lowerer<'a> {
             return;
         }
 
-        if no_other && self.setup.setup.layout.counts && pending_tick <= 255 && scalar_seq.len() == 2 {
+        if no_other && scalar_seq.len() == 2 && (!self.setup.setup.layout.counts || pending_tick <= 255) {
             let (d0, s0) = scalar_seq[0];
             let (d1, s1) = scalar_seq[1];
-            let op =
-                if self.setup.setup.layout.stop.is_some() { Op::PollTickMov2Jmp } else { Op::PollTickMov2JmpNostop };
+            let op = if !self.setup.setup.layout.counts {
+                Op::PollUncountedMov2Jmp
+            } else if self.setup.setup.layout.stop.is_some() {
+                Op::PollTickMov2Jmp
+            } else {
+                Op::PollTickMov2JmpNostop
+            };
             let at = self.code.len();
             self.push_op(enc_abcd(op, pending_tick as u8, d0, s0, d1, 0));
             let w2 = self.code.len();
@@ -4152,7 +6234,7 @@ impl<'a> Lowerer<'a> {
         let wants_invert = latch_info.is_none() && !t_moves && next_b == Some(t_to) && !self.is_entry_block[t_to];
         let invert = match pre_cmp {
             Some(pv) if matches!(self.f.inst(pv).op, IrOp::Bin(Bin::Add | Bin::Sub, ..)) => {
-                wants_invert && matches!(cmp_op, Cmp::Eq | Cmp::Ne) && self.const_val(b).is_some()
+                wants_invert && matches!(cmp_op, Cmp::Eq | Cmp::Ne | Cmp::SLt | Cmp::SLe) && self.const_val(b).is_some()
             }
             _ => wants_invert,
         };
@@ -4174,27 +6256,65 @@ impl<'a> Lowerer<'a> {
         let mut emitted = false;
         if let Some(pv) = pre_cmp {
             match self.f.inst(pv).op {
+                IrOp::Cast(Cast::SExt, x) => {
+                    let dst_sext = self.vreg_dst(pv);
+                    let src_x = self.vreg_dst(x);
+                    let imm = if a == x { self.const_val(b).unwrap() } else { self.const_val(a).unwrap() };
+                    let op = if cmp_op == Cmp::Eq { Op::FusedSext32Cmp32EqViBr } else { Op::FusedSext32Cmp32NeViBr };
+                    let at = self.code.len();
+                    self.push_op(enc_lohi(op, dst_sext, src_x, imm as u16, 0));
+                    self.fixups.push(Fixup::Hi16(at, taken_label));
+                    emitted = true;
+                }
+                IrOp::Get(r) => {
+                    let reg_off = self.setup.setup.guest.regs[r.0 as usize].offset as u16;
+                    let dst = if self.is_single_use(pv) { 255u8 } else { self.vreg_dst(pv) };
+                    let imm = if a == pv { self.const_val(b).unwrap() } else { self.const_val(a).unwrap() };
+                    let op = if cmp_op == Cmp::Eq { Op::FusedGet32Cmp32EqViBr } else { Op::FusedGet32Cmp32NeViBr };
+                    let at = self.code.len();
+                    self.push_op(enc_lohi(op, dst, 0, reg_off, 0));
+                    self.code.push(imm as u32 as u64);
+                    self.fixups.push(Fixup::Hi16W2(at, taken_label));
+                    emitted = true;
+                }
                 IrOp::Bin(Bin::And, x, m) => {
-                    let (val_v, mask) = if let Some(k) = self.const_val(m) {
-                        (x, k as u16)
+                    let (val_v, mask32) = if let Some(k) = self.const_val(m) {
+                        (x, k as u32)
                     } else {
-                        (m, self.const_val(x).unwrap() as u16)
+                        (m, self.const_val(x).unwrap() as u32)
                     };
-                    if let Some(ov) = pre_or
-                        && let IrOp::Bin(Bin::Or, ox, oy) = self.f.inst(ov).op
-                    {
-                        let sx = self.vreg_dst(ox);
-                        let sy = self.vreg_dst(oy);
-                        let op = if cmp_op == Cmp::Eq { Op::FusedOrAnd32CmpEq0Br } else { Op::FusedOrAnd32CmpNe0Br };
-                        let at = self.code.len();
-                        self.push_op(enc_abcd(op, sx, sy, mask as u8, pending_tick as u8, 0));
-                        self.fixups.push(Fixup::Hi16(at, taken_label));
-                        emitted = true;
+                    if let Some(ov) = pre_or {
+                        match self.f.inst(ov).op {
+                            IrOp::Bin(Bin::Or, ox, oy) => {
+                                let sx = self.vreg_dst(ox);
+                                let sy = self.vreg_dst(oy);
+                                let op =
+                                    if cmp_op == Cmp::Eq { Op::FusedOrAnd32CmpEq0Br } else { Op::FusedOrAnd32CmpNe0Br };
+                                let at = self.code.len();
+                                self.push_op(enc_abcd(op, sx, sy, mask32 as u8, pending_tick as u8, 0));
+                                self.fixups.push(Fixup::Hi16(at, taken_label));
+                                emitted = true;
+                            }
+                            IrOp::Get(r) => {
+                                let reg_off = self.setup.setup.guest.regs[r.0 as usize].offset as u16;
+                                let op = if cmp_op == Cmp::Eq {
+                                    Op::FusedGet32And32ImmCmpEq0Br
+                                } else {
+                                    Op::FusedGet32And32ImmCmpNe0Br
+                                };
+                                let at = self.code.len();
+                                self.push_op(enc_lohi(op, 0, 0, reg_off, 0));
+                                self.code.push(u64::from(mask32));
+                                self.fixups.push(Fixup::Hi16W2(at, taken_label));
+                                emitted = true;
+                            }
+                            _ => unreachable!(),
+                        }
                     } else {
                         let sx = self.vreg_dst(val_v);
                         let op = if cmp_op == Cmp::Eq { Op::FusedAnd32ViCmpEq0Br } else { Op::FusedAnd32ViCmpNe0Br };
                         let at = self.code.len();
-                        self.push_op(enc_lohi(op, sx, 0, mask, 0));
+                        self.push_op(enc_lohi(op, sx, 0, mask32 as u16, 0));
                         self.fixups.push(Fixup::Hi16(at, taken_label));
                         emitted = true;
                     }
@@ -4219,11 +6339,14 @@ impl<'a> Lowerer<'a> {
                         self.fixups.push(Fixup::Lower32(w2, Target::ColdStub(stub)));
                         emitted = true;
                     } else if let Some(imm) = self.const_val(b) {
-                        let iop = match cmp_op {
-                            Cmp::Eq => Op::FusedAdd32ViCmpEqBr,
-                            Cmp::Ne => Op::FusedAdd32ViCmpNeBr,
-                            Cmp::SLt => Op::FusedAdd32ViCmpSltBr,
-                            Cmp::ULt => Op::FusedAdd32ViCmpUltBr,
+                        let iop = match (cmp_op, flipped_gt) {
+                            (Cmp::Eq, false) => Op::FusedAdd32ViCmpEqBr,
+                            (Cmp::Ne, false) => Op::FusedAdd32ViCmpNeBr,
+                            (Cmp::SLt, false) => Op::FusedAdd32ViCmpSltBr,
+                            (Cmp::SLe, false) => Op::FusedAdd32ViCmpSleBr,
+                            (Cmp::SLe, true) => Op::FusedAdd32ViCmpSgtBr,
+                            (Cmp::SLt, true) => Op::FusedAdd32ViCmpSgeBr,
+                            (Cmp::ULt, false) => Op::FusedAdd32ViCmpUltBr,
                             _ => unreachable!(),
                         };
                         let at = self.code.len();
@@ -4248,16 +6371,31 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        // Try immediate cmp+br (fits signed i16 / unsigned u16, with pending_tick <= 255!).
-        let cb = self.const_val(b);
+        // Try immediate cmp+br (fits signed i16 / unsigned u16, with pending_tick <= 255!), handling both RHS and LHS constants!
+        let (cmp_lhs, cmp_imm, eff_cmp_op, eff_flipped_gt) = if let Some(imm) = self.const_val(b) {
+            (a, Some(imm), cmp_op, flipped_gt)
+        } else if let Some(imm) = self.const_val(a) {
+            let (sw_op, sw_gt) = match (cmp_op, flipped_gt) {
+                (Cmp::Eq, f) => (Cmp::Eq, f),
+                (Cmp::Ne, f) => (Cmp::Ne, f),
+                (Cmp::SLt, f) => (Cmp::SLe, !f),
+                (Cmp::SLe, f) => (Cmp::SLt, !f),
+                (Cmp::ULt, f) => (Cmp::ULe, !f),
+                (Cmp::ULe, f) => (Cmp::ULt, !f),
+                other => other,
+            };
+            (b, Some(imm), sw_op, sw_gt)
+        } else {
+            (a, None, cmp_op, flipped_gt)
+        };
         if !emitted
             && !wide
             && pending_tick <= 255
-            && let Some(imm) = cb
+            && let Some(imm) = cmp_imm
         {
             let fits_signed = i16::try_from(imm as u32 as i32).is_ok();
             let fits_unsigned = u16::try_from(imm as u32).is_ok();
-            let iop = match (cmp_op, flipped_gt) {
+            let iop = match (eff_cmp_op, eff_flipped_gt) {
                 (Cmp::Eq, false) if fits_signed => Some((Op::Cmp32EqViBr, Op::Cmp32EqAiBr)),
                 (Cmp::Ne, false) if fits_signed => Some((Op::Cmp32NeViBr, Op::Cmp32NeAiBr)),
                 (Cmp::SLt, false) if fits_signed => Some((Op::Cmp32SltViBr, Op::Cmp32SltAiBr)),
@@ -4272,12 +6410,12 @@ impl<'a> Lowerer<'a> {
             };
             if let Some((vi_op, ai_op)) = iop {
                 let lo16 = imm as u16;
-                if self.live_acc_i == Some(a) && vi_op != ai_op {
+                if self.live_acc_i == Some(cmp_lhs) && vi_op != ai_op {
                     let at = self.code.len();
                     self.push_op(enc_lohi(ai_op, 0, pending_tick as u8, lo16, 0));
                     self.fixups.push(Fixup::Hi16(at, taken_label));
                 } else {
-                    let sa = self.ensure_vreg(a, SCRATCH_S0);
+                    let sa = self.ensure_vreg(cmp_lhs, SCRATCH_S0);
                     let at = self.code.len();
                     self.push_op(enc_lohi(vi_op, sa, pending_tick as u8, lo16, 0));
                     self.fixups.push(Fixup::Hi16(at, taken_label));
@@ -4288,12 +6426,12 @@ impl<'a> Lowerer<'a> {
             && wide
             && pending_tick <= 255
             && !flipped_gt
-            && matches!(cmp_op, Cmp::Eq | Cmp::Ne)
-            && let Some(imm) = cb
+            && matches!(eff_cmp_op, Cmp::Eq | Cmp::Ne)
+            && let Some(imm) = cmp_imm
             && i16::try_from(imm as i64).is_ok()
         {
-            let sa = self.ensure_vreg(a, SCRATCH_S0);
-            let iop = if cmp_op == Cmp::Eq { Op::Cmp64EqViBr } else { Op::Cmp64NeViBr };
+            let sa = self.ensure_vreg(cmp_lhs, SCRATCH_S0);
+            let iop = if eff_cmp_op == Cmp::Eq { Op::Cmp64EqViBr } else { Op::Cmp64NeViBr };
             let at = self.code.len();
             self.push_op(enc_lohi(iop, sa, pending_tick as u8, imm as i16 as u16, 0));
             self.fixups.push(Fixup::Hi16(at, taken_label));
@@ -4434,21 +6572,42 @@ impl<'a> Lowerer<'a> {
             //      wait — if UNLINKED, `LinkDirectTick` jumps to the exit stub AFTER adding `s.cycles`!
             //      So for the exit stub's `ColdExit`, simply set `exit.cycles = 0` (since `LinkDirectTick` already added `s.cycles`!)
             //      AND set `write_count = 0` (since `emit_sync` already flushed all registers!!).
-            self.emit_sync(snap);
-            if total_cycles > 0 && layout.counts {
-                // Add all cycles before dispatching! Then cold exit has `cycles = 0`.
-                // Wait: what if `has_limit` (uncounted + calls)? Then `counts` is false anyway!
-            }
+            let deferred =
+                self.emit_sync_deferred(snap, layout.limit().is_none(), false, layout.limit().is_none(), false);
             let cold_idx = self.cold.len();
             self.exits.push(Exit { why: Why::Left(how), pc: Some(target_pc), next: Some(NO_NEXT), cycles: 0 });
             self.cold.push(CColdExit::default());
 
             if layout.limit().is_some() {
                 self.push_op(enc(Op::LinkDirectLimit, 0, 0, 0));
-            } else if total_cycles > 0 && layout.counts {
-                self.push_op(enc(Op::LinkDirectTick, 0, 0, total_cycles));
             } else {
-                self.push_op(enc(Op::LinkDirect, 0, 0, 0));
+                let tick = if layout.counts { total_cycles } else { 0 };
+                match deferred {
+                    DeferredSync::Pin(pidx, slot) => {
+                        let op = if pidx == 0 { Op::MovP0LinkDirect } else { Op::MovP1LinkDirect };
+                        self.push_op(enc(op, 0, slot, tick));
+                    }
+                    DeferredSync::Put32Imm(off, imm) => {
+                        self.push_op(enc(Op::Put32ImmLinkDirect, 0, 0, off));
+                        self.code.push(u64::from(imm) | (u64::from(tick) << 32));
+                    }
+                    DeferredSync::Mov1(d0, s0) => {
+                        self.push_op(enc(Op::MovVToVLinkDirect, d0, s0, tick));
+                    }
+                    DeferredSync::Const32(d0, imm) if tick <= 255 => {
+                        self.push_op(enc(Op::Const32ToVLinkDirect, d0, tick as u8, imm));
+                    }
+                    DeferredSync::Const32(d0, imm) => {
+                        self.push_op(enc(Op::Const32ToV, d0, 0, imm));
+                        self.push_op(enc(Op::LinkDirectTick, 0, 0, tick));
+                    }
+                    _ if tick > 0 => {
+                        self.push_op(enc(Op::LinkDirectTick, 0, 0, tick));
+                    }
+                    _ => {
+                        self.push_op(enc(Op::LinkDirect, 0, 0, 0));
+                    }
+                }
             }
             let patch_word = self.code.len();
             self.code.push(0); // patched by Linker (initialized to exit_word)
@@ -4467,15 +6626,25 @@ impl<'a> Lowerer<'a> {
             if pending_tick > 0 && layout.counts {
                 self.push_op(enc(Op::Tick, 0, 0, pending_tick));
             }
-            // Capture target pc BEFORE sync (in case sync modifies pin0/pin1!).
-            let pc_slot = match s.pc {
+            // Capture target pc BEFORE sync (in case sync modifies pin0/pin1 or the shadowed reg holding pc!).
+            let mut pc_slot = match s.pc {
                 Pc::Const(p) => {
                     self.emit_const_to_v(SCRATCH_S3, p);
                     SCRATCH_S3
                 }
                 Pc::Value(v) => self.ensure_vreg(v, SCRATCH_S3),
             };
-            self.emit_sync(snap);
+            if pc_slot < self.setup.shadow_count
+                && self.f.snap(snap).1.iter().any(|&(r, _)| self.setup.reg_shadow[r.0 as usize] == Some(pc_slot))
+            {
+                self.push_op(enc(Op::MovVToV, SCRATCH_S3, pc_slot, 0));
+                pc_slot = SCRATCH_S3;
+            }
+            let fast_direct = matches!(layout.links, Some(dragoon_runtime::Links::Direct(ref d)) if !d.twice)
+                && layout.limit().is_none();
+            let fast_hashed =
+                matches!(layout.links, Some(dragoon_runtime::Links::Hashed(_))) && layout.limit().is_none();
+            let deferred = self.emit_sync_deferred(snap, fast_direct, false, fast_direct, false);
 
             // Cold exit if table lookup misses: registers are already synced, cycles still need `s.cycles`!
             let (pc_const, pc_loc_kind, pc_cslot) = match s.pc {
@@ -4486,13 +6655,35 @@ impl<'a> Lowerer<'a> {
             self.exits.push(Exit { why: Why::Left(how), pc: pc_const, next: Some(NO_NEXT), cycles: s.cycles });
             self.cold.push(CColdExit { pc_loc_kind, pc_slot: pc_cslot, ..Default::default() });
 
-            let fast_direct = matches!(layout.links, Some(dragoon_runtime::Links::Direct(ref d)) if !d.twice)
-                && layout.limit().is_none();
-            let fast_hashed =
-                matches!(layout.links, Some(dragoon_runtime::Links::Hashed(_))) && layout.limit().is_none();
             if fast_direct {
                 let tick = if layout.counts { s.cycles } else { 0 };
-                self.push_op(enc(Op::LinkDirectTbl, pc_slot, 0, tick));
+                match deferred {
+                    DeferredSync::Pin(pidx, slot) => {
+                        let op = if pidx == 0 { Op::MovP0LinkDirectTbl } else { Op::MovP1LinkDirectTbl };
+                        self.push_op(enc(op, pc_slot, slot, tick));
+                    }
+                    DeferredSync::Put32Imm(off, imm) => {
+                        self.push_op(enc(Op::Put32ImmLinkDirectTbl, pc_slot, 0, off));
+                        self.code.push(u64::from(imm) | (u64::from(tick) << 32));
+                    }
+                    DeferredSync::Mov1(d0, s0) if tick <= u16::MAX as u32 => {
+                        self.push_op(enc_abcd(Op::MovVToVLinkDirectTbl, pc_slot, d0, s0, 0, tick as u16));
+                    }
+                    DeferredSync::Mov1(d0, s0) => {
+                        self.push_op(enc(Op::MovVToV, d0, s0, 0));
+                        self.push_op(enc(Op::LinkDirectTbl, pc_slot, 0, tick));
+                    }
+                    DeferredSync::Const32(d0, imm) if tick == 0 => {
+                        self.push_op(enc(Op::Const32ToVLinkDirectTbl, pc_slot, d0, imm));
+                    }
+                    DeferredSync::Const32(d0, imm) => {
+                        self.push_op(enc(Op::Const32ToV, d0, 0, imm));
+                        self.push_op(enc(Op::LinkDirectTbl, pc_slot, 0, tick));
+                    }
+                    _ => {
+                        self.push_op(enc(Op::LinkDirectTbl, pc_slot, 0, tick));
+                    }
+                }
             } else if fast_hashed {
                 let tick = if layout.counts { s.cycles } else { 0 };
                 self.push_op(enc(Op::LinkHashedTbl, pc_slot, 0, tick));

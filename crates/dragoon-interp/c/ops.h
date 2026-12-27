@@ -614,6 +614,131 @@ typedef enum DragoonInterpOp {
     DI_OP_FUSED_ADD32_VI_CMP_NE0_POLL_BR_NOSTOP, /* same without stop byte */
     DI_OP_ST32BE_MASK_CHK_A,          /* checked masked 32-bit store reading acc_i instead of vregs[a] */
 
+    /* ---- Inline Checked Space 0 Loads (unmasked/biased 32-bit addr) ---- */
+    DI_OP_LD8U_CHK,
+    DI_OP_LD8S_CHK,
+    DI_OP_LD16BE_U_CHK,
+    DI_OP_LD16BE_S_CHK,
+    DI_OP_LD32BE_CHK,
+    DI_OP_LD32BE_CHK_A,               /* base=acc_i, dst=vregs[a]+acc_i */
+    DI_OP_LD32BE_CHK_P0,              /* base=pin0, dst=vregs[a]+acc_i */
+    DI_OP_LD32BE_CHK_P1,              /* base=pin1, dst=vregs[a]+acc_i */
+    DI_OP_LD32BE_CHK_TO_A,            /* base=vregs[b], dst=acc_i only */
+    DI_OP_LD32BE_CHK_P0_TO_A,         /* base=pin0, dst=acc_i only */
+    DI_OP_LD32BE_CHK_P1_TO_A,         /* base=pin1, dst=acc_i only */
+    DI_OP_LD32BE_CHK_F,               /* base=vregs[b], dst=acc_f only */
+    DI_OP_LD64BE_CHK,
+    DI_OP_LD64BE_CHK_F,               /* base=vregs[b], dst=acc_f only */
+
+    /* ---- 1-Word Known::Tables Dirty Stores (unmasked/biased 32-bit Space 0, no protect) ---- */
+    DI_OP_ST8_DIRTY_V_V,
+    DI_OP_ST16BE_DIRTY_V_V,
+    DI_OP_ST32BE_DIRTY_V_V,
+    DI_OP_ST32BE_DIRTY_P0_V,
+    DI_OP_ST32BE_DIRTY_P1_V,
+    DI_OP_ST32BE_DIRTY_V_A,
+    DI_OP_ST32BE_DIRTY_P0_A,
+    DI_OP_ST32BE_DIRTY_P1_A,
+    DI_OP_ST32BE_DIRTY_V_F,
+    DI_OP_ST64BE_DIRTY_V_V,
+    DI_OP_ST64BE_DIRTY_V_F,
+
+    /* ---- Inline Checked Space 0 Stores (unmasked/biased 32-bit addr) ---- */
+    DI_OP_ST8_CHK,
+    DI_OP_ST16BE_CHK,
+    DI_OP_ST32BE_CHK,
+    DI_OP_ST32BE_CHK_A,
+    DI_OP_ST32BE_CHK_P0_V,
+    DI_OP_ST32BE_CHK_P1_V,
+    DI_OP_ST32BE_CHK_P0_A,
+    DI_OP_ST32BE_CHK_F,
+    DI_OP_ST64BE_CHK,
+    DI_OP_ST64BE_CHK_F,
+
+    /* ---- Profile-driven Sync / Link / Uncounted Poll / Generic Fusions ---- */
+    DI_OP_PUT32_3,
+    DI_OP_PUT64_3,
+    DI_OP_MOV_V_TO_P0P1,
+    DI_OP_MOV_V_TO_P0_JMP,
+    DI_OP_MOV_V_TO_P1_JMP,
+    DI_OP_MOV_P0_LINK_DIRECT,
+    DI_OP_MOV_P1_LINK_DIRECT,
+    DI_OP_MOV_P0_LINK_DIRECT_TBL,
+    DI_OP_MOV_P1_LINK_DIRECT_TBL,
+    DI_OP_POLL_UNCOUNTED_MOV1_JMP,
+    DI_OP_POLL_UNCOUNTED_MOV2_JMP,
+    DI_OP_FUSED_GET32_ST32BE_V,
+    DI_OP_FUSED_GET64_FCUT_ST32BE_V,
+    DI_OP_FUSED_GET32_AND32_IMM,
+    DI_OP_FUSED_GET32_ADD32_IMM,
+    DI_OP_FUSED_LD32BE_2_V,
+    DI_OP_FUSED_LD32BE_2_P0,
+    DI_OP_FUSED_ST32BE_2_V,
+    DI_OP_FUSED_ST32BE_P0_P0,
+    DI_OP_FUSED_CHECK_ADDR32_TABLES_FAST,
+    DI_OP_FUSED_SHL32_OR32_V,
+    DI_OP_FUSED_SHRU32_AND32_V,
+    DI_OP_FUSED_FMUL32_TO_F64,
+    DI_OP_FUSED_FADD32_TO_F64,
+    DI_OP_FUSED_FSUB32_TO_F64,
+    DI_OP_FUSED_GUARD_CMP32_EQ_VI,
+    DI_OP_FUSED_GUARD_CMP32_NE_VI,
+    DI_OP_FUSED_AND32_VI_POLL_UNCOUNTED,
+    DI_OP_FUSED_AND32_AI_POLL_UNCOUNTED,
+
+    /* ---- Wave 1 Profile-driven Guest-Agnostic Fusions ---- */
+    DI_OP_PUT32_P0,
+    DI_OP_PUT32_P1,
+    DI_OP_PUT32_IMM2,
+    DI_OP_PUT32_IMM_AND_V,
+    DI_OP_PUT32_AND_64_V,
+    DI_OP_PUT64_8,
+    DI_OP_PUT32_2_JMP,
+    DI_OP_PUT32_IMM_LINK_DIRECT,
+    DI_OP_PUT32_IMM_LINK_DIRECT_TBL,
+    DI_OP_FUSED_ADD32_VI_CMP_SLE_BR,
+    DI_OP_FUSED_ADD32_VI_CMP_SGT_BR,
+    DI_OP_FUSED_ADD32_VI_CMP_SGE_BR,
+    DI_OP_FUSED_SEXT32_CMP32_EQ_VI_BR,
+    DI_OP_FUSED_SEXT32_CMP32_NE_VI_BR,
+    DI_OP_FUSED_GET32_CMP32_EQ_VI_BR,
+    DI_OP_FUSED_GET32_CMP32_NE_VI_BR,
+    DI_OP_FUSED_GET32_AND32_IMM_CMP_EQ0_BR,
+    DI_OP_FUSED_GET32_AND32_IMM_CMP_NE0_BR,
+    DI_OP_FUSED_GET32_SEXT64,
+    DI_OP_FUSED_SHL32_AND32_V,
+    DI_OP_FUSED_GET32_CHECK_ADDR32_FAST,
+    DI_OP_FUSED_CHECK_ADDR32_LD32BE,
+    DI_OP_FUSED_CHECK_ADDR32_LD8U,
+    DI_OP_FUSED_GET32_CHECK_ADDR32_LD32BE,
+    DI_OP_FUSED_GET32_CHECK_ADDR32_LD8U,
+    DI_OP_FUSED_GET32_LD32BE_CHK,
+    DI_OP_FUSED_GET32_LD8U_CHK,
+    DI_OP_FUSED_LD8U_CHK_ADD32_VI,
+    DI_OP_FUSED_LD32BE_CHK_CHASE,
+
+    /* ---- Direct Guest-Register Shadowing Sync/Link Ops ---- */
+    DI_OP_MOV3_VV,
+    DI_OP_MOV4_VV,
+    DI_OP_CONST32_TO_V2,
+    DI_OP_CONST32_TO_V_LINK_DIRECT,
+    DI_OP_CONST32_TO_V_LINK_DIRECT_TBL,
+    DI_OP_MOV_V_TO_V_LINK_DIRECT,
+    DI_OP_MOV_V_TO_V_LINK_DIRECT_TBL,
+
+    /* ---- Batch load/store, pin0 64-bit, checked byte-loop, and 1-compare range checks ---- */
+    DI_OP_LD64BE_P0_V,
+    DI_OP_ST64BE_P0_V,
+    DI_OP_FUSED_LD32BE_4_V,
+    DI_OP_FUSED_ST32BE_4_V,
+    DI_OP_FUSED_FCUT_ST32BE_2_V,
+    DI_OP_FUSED_ST8_CHK_ADD32_VI,
+    DI_OP_FUSED_LD8U_CHK_ST8_CHK,
+    DI_OP_CHECK_ADDR32_FAST_V,
+    DI_OP_CHECK_ADDR32_FAST_P0,
+    DI_OP_FUSED_CHECK_ADDR32_TABLES2_V,
+    DI_OP_FUSED_CHECK_ADDR32_TABLES2_P0,
+
     DI_OP_BASE_COUNT
 } DragoonInterpOp;
 
@@ -670,5 +795,76 @@ DRAGOON_INTERP_COLD uint64_t di_vec_extract(const uint8_t *src, uint8_t lane, ui
 DRAGOON_INTERP_COLD void di_vec_insert(uint8_t *dst, const uint8_t *src, uint8_t lane, uint8_t idx, uint64_t val);
 DRAGOON_INTERP_COLD void di_vec_shuffle(uint8_t *dst, const uint8_t *s1, const uint8_t *s2, const uint8_t *pat);
 DRAGOON_INTERP_COLD void di_vec_lookup(uint8_t *dst, const uint8_t *s1, const uint8_t *s2);
+
+#if defined(__x86_64__) && defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
+/* Contiguous bulk sync between caller `state` and shadowed guest registers in `frame.vregs[0..shadow_reg_count]`. */
+static inline void di_shadow_load(const DragoonInterpSetup *setup, const uint8_t *state, uint64_t *vregs) {
+    const DragoonShadowRun *runs = setup->shadow_runs;
+    uint32_t n = setup->shadow_run_count;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *src = state + runs[i].state_off;
+        uint64_t *dst = vregs + runs[i].vreg_start;
+        uint32_t cnt = runs[i].count;
+        uint8_t ty = runs[i].ty;
+        if (ty == 2) {
+            __builtin_memcpy(dst, src, (size_t)cnt * 8u);
+        } else if (ty == 1) {
+            uint32_t j = 0;
+#if defined(__x86_64__) && defined(__AVX2__)
+            for (; j + 4u <= cnt; j += 4u) {
+                __m128i v4 = _mm_loadu_si128((const __m128i *)(src + (size_t)j * 4u));
+                _mm256_storeu_si256((__m256i *)(dst + j), _mm256_cvtepu32_epi64(v4));
+            }
+#else
+            for (; j + 4u <= cnt; j += 4u) {
+                dst[j] = (uint64_t)di_rd32(src + (size_t)j * 4u);
+                dst[j + 1u] = (uint64_t)di_rd32(src + (size_t)(j + 1u) * 4u);
+                dst[j + 2u] = (uint64_t)di_rd32(src + (size_t)(j + 2u) * 4u);
+                dst[j + 3u] = (uint64_t)di_rd32(src + (size_t)(j + 3u) * 4u);
+            }
+#endif
+            for (; j < cnt; j++) dst[j] = (uint64_t)di_rd32(src + (size_t)j * 4u);
+        } else {
+            for (uint32_t j = 0; j < cnt; j++) dst[j] = (uint64_t)(src[j] & 1u);
+        }
+    }
+}
+
+static inline void di_shadow_store(const DragoonInterpSetup *setup, uint8_t *state, const uint64_t *vregs) {
+    const DragoonShadowRun *runs = setup->shadow_runs;
+    uint32_t n = setup->shadow_run_count;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t *dst = state + runs[i].state_off;
+        const uint64_t *src = vregs + runs[i].vreg_start;
+        uint32_t cnt = runs[i].count;
+        uint8_t ty = runs[i].ty;
+        if (ty == 2) {
+            __builtin_memcpy(dst, src, (size_t)cnt * 8u);
+        } else if (ty == 1) {
+            uint32_t j = 0;
+#if defined(__x86_64__) && defined(__AVX2__)
+            const __m256i shuf = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+            for (; j + 4u <= cnt; j += 4u) {
+                __m256i v4 = _mm256_loadu_si256((const __m256i *)(src + j));
+                __m256i packed = _mm256_permutevar8x32_epi32(v4, shuf);
+                _mm_storeu_si128((__m128i *)(dst + (size_t)j * 4u), _mm256_castsi256_si128(packed));
+            }
+#else
+            for (; j + 4u <= cnt; j += 4u) {
+                di_wr32(dst + (size_t)j * 4u, (uint32_t)src[j]);
+                di_wr32(dst + (size_t)(j + 1u) * 4u, (uint32_t)src[j + 1u]);
+                di_wr32(dst + (size_t)(j + 2u) * 4u, (uint32_t)src[j + 2u]);
+                di_wr32(dst + (size_t)(j + 3u) * 4u, (uint32_t)src[j + 3u]);
+            }
+#endif
+            for (; j < cnt; j++) di_wr32(dst + (size_t)j * 4u, (uint32_t)src[j]);
+        } else {
+            for (uint32_t j = 0; j < cnt; j++) dst[j] = (uint8_t)(src[j] & 1u);
+        }
+    }
+}
 
 #endif /* DRAGOON_INTERP_OPS_H */

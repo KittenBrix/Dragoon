@@ -448,7 +448,11 @@ impl Inner {
                     }
                     c.backend
                 }
-                None => self.fresh.lock().unwrap().pop().unwrap_or_else(|| (self.config.backend)(self.setup.clone())),
+                None => self.fresh.lock().unwrap().pop().unwrap_or_else(|| {
+                    let mut b = (self.config.backend)(self.setup.clone());
+                    b.set_link_epoch(self.link_epoch.clone());
+                    b
+                }),
             };
             self.entry.store(backend.entry(&mut memory).0 as usize, Release);
             return Compiler { backend, memory, age: shared.age };
@@ -488,7 +492,11 @@ impl Inner {
             Kind::Careful => return,
         };
         if kind == Kind::Usual {
+            let prev = self.table.get(pc);
             self.table.set(pc, code.unwrap_or(0));
+            if prev.is_some_and(|p| p != 0) {
+                self.link_epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
         }
         unsafe { linker.link(to, code) };
     }
@@ -691,6 +699,7 @@ impl Inner {
             }
         }
         shared.regions.iter().for_each(|((pc, _), _)| self.table.set(*pc, 0));
+        self.link_epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
         let changes = std::mem::take(&mut shared.changes);
         let check_fails = std::mem::take(&mut shared.check_fails);
         let executable = shared.executable;

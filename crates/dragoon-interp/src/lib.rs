@@ -47,10 +47,23 @@ pub struct Quick {
     pub store: Option<unsafe extern "C" fn(usize, u64, u64, u32) -> u64>,
     /// Optional write-gather pipe checked before [`Self::store`].
     pub pipe: Option<Pipe>,
+    /// Optional secondary contiguous host-memory window for Space 0 (e.g. scratchpad / locked cache).
+    pub fast_window: Option<FastWindow>,
     /// Optional fixed host address below 2 GiB of Space 0 memory.
     pub low: Option<i32>,
     /// When true, a wrong address in a guarded space leaves with `Why::Fault`.
     pub leave_on_fault: bool,
+}
+
+/// An additional contiguous host-memory window for Space 0 handled inline without slow callbacks.
+#[derive(Clone, Copy, Debug)]
+pub struct FastWindow {
+    /// Guest start address of the window.
+    pub base: u32,
+    /// Byte length of the window.
+    pub len: u32,
+    /// Signed byte offset from Space 0 host memory base to this window's backing storage.
+    pub host_offset: i32,
 }
 
 /// A memory-mapped write-gather pipe.
@@ -89,6 +102,21 @@ pub struct CustomOp {
     pub matcher: Box<CustomMatcher>,
 }
 
+/// A direct-chained handler supplied by an emulator: executes `first_op`'s body and then
+/// direct-tailcalls `second_op`'s handler (or a 2-op chain for `third_op != u16::MAX`),
+/// eliminating the indirect dispatch jump between them.
+#[derive(Clone, Copy, Debug)]
+pub struct CustomChain {
+    /// Built-in opcode (`BaseOp as u16`) of the first instruction.
+    pub first_op: u16,
+    /// Built-in opcode (`BaseOp as u16`) of the second instruction.
+    pub second_op: u16,
+    /// Optional third built-in opcode (`u16::MAX` for a 2-op chain).
+    pub third_op: u16,
+    /// Function pointer (`dragoon_interp_handler_t`) in `DRAGOON_INTERP_SECTION`.
+    pub handler: usize,
+}
+
 /// Compiles Dragoon IR to threaded interpreter bytecode.
 pub struct Compiler {
     setup: Arc<OwnedSetup>,
@@ -103,7 +131,21 @@ impl Compiler {
 
     /// Creates a new interpreter backend with optional quick-store/pipe paths and custom superinstructions.
     pub fn with(setup: Setup, tuning: Tuning, quick: Quick, custom_ops: Vec<Arc<CustomOp>>) -> Self {
-        Self { setup: OwnedSetup::new(setup, tuning, quick, custom_ops), scratch: lower::Scratch::default() }
+        Self::with_chains(setup, tuning, quick, custom_ops, vec![])
+    }
+
+    /// Creates a new interpreter backend with custom superinstructions and direct-chained handlers.
+    pub fn with_chains(
+        setup: Setup,
+        tuning: Tuning,
+        quick: Quick,
+        custom_ops: Vec<Arc<CustomOp>>,
+        custom_chains: Vec<CustomChain>,
+    ) -> Self {
+        Self {
+            setup: OwnedSetup::new(setup, tuning, quick, custom_ops, custom_chains),
+            scratch: lower::Scratch::default(),
+        }
     }
 }
 
@@ -115,6 +157,13 @@ unsafe fn set_jump(at: usize, to: usize) {
 impl Backend for Compiler {
     fn executable(&self) -> bool {
         false
+    }
+
+    fn set_link_epoch(&mut self, epoch: Arc<std::sync::atomic::AtomicU64>) {
+        if let Some(owned) = Arc::get_mut(&mut self.setup) {
+            owned.c_setup.link_epoch_ptr = epoch.as_ptr().cast_const();
+            owned._link_epoch = Some(epoch);
+        }
     }
 
     fn entry(&mut self, _memory: &mut Memory) -> Entry {

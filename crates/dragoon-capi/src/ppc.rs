@@ -1,4 +1,7 @@
-use crate::{CapiPipe, Compute, FastStore, Marks, Options, SlowHandlers, SlowLoad, SlowStore, interp_slow, x64_slow};
+use crate::{
+    CapiPipe, Compute, FastStore, InterpOptions, Marks, Options, SlowHandlers, SlowLoad, SlowStore, interp_slow,
+    x64_slow,
+};
 use dragoon_engine::{Context, Decoder, Engine};
 use dragoon_ir::guest::{Base, ByteMap, Reg, Space, Storage};
 use dragoon_ir::{Around, Function, Guest, Shape, Type};
@@ -206,10 +209,44 @@ pub unsafe extern "C" fn dragoon_ppc_interp_memory_new(
     estimates: *const [Compute; 2],
     memory: *const PpcMemory,
 ) -> *mut Engine {
+    unsafe { dragoon_ppc_interp_memory_new_ex(options, registers, estimates, memory, std::ptr::null()) }
+}
+
+/// Like [`dragoon_ppc_interp_memory_new`], with optional interpreter-specific extras (such as a secondary fast window).
+///
+/// # Safety
+/// See `dragoon.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dragoon_ppc_interp_memory_new_ex(
+    options: *const Options,
+    registers: *const Registers,
+    estimates: *const [Compute; 2],
+    memory: *const PpcMemory,
+    interp: *const InterpOptions,
+) -> *mut Engine {
     let (options, r, estimates, mem) = unsafe { (&*options, &*registers, &*estimates, memory.as_ref()) };
+    let fast_window = unsafe { interp.as_ref() }
+        .and_then(|ex| unsafe { ex.fast_window.as_ref() })
+        .map(|fw| dragoon_interp::FastWindow { base: fw.base, len: fw.len, host_offset: fw.host_offset });
+    let chains = unsafe { interp.as_ref() }
+        .filter(|ex| !ex.chains.is_null() && ex.chain_count > 0)
+        .map(|ex| {
+            let slice = unsafe { std::slice::from_raw_parts(ex.chains, ex.chain_count) };
+            slice
+                .iter()
+                .map(|c| dragoon_interp::CustomChain {
+                    first_op: c.first_op,
+                    second_op: c.second_op,
+                    third_op: c.third_op,
+                    handler: c.handler as usize,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let (decode, slow) = ppc_setup(options, r, mem, false);
-    // Pin PowerPC r1 (stack pointer) and r3 (primary argument/return register) in host CPU registers.
-    interp_slow(Box::new(decode), options, 0, estimates.to_vec(), slow, [Some(Reg(1)), Some(Reg(3))])
+    // Pin PowerPC r1 (stack pointer) in host CPU register `pin0`; r3 stays directly shadowed in `vregs`
+    // to avoid `MovP1ToV` spill traffic on general ALU/load/branch instructions.
+    interp_slow(Box::new(decode), options, 0, estimates.to_vec(), slow, [Some(Reg(1)), None], fast_window, chains)
 }
 
 /// A field of the condition register as four bits.
