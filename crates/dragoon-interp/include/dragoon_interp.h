@@ -40,7 +40,7 @@ extern "C" {
 #endif
 
 #if defined(__APPLE__)
-#define DRAGOON_INTERP_SECTION __attribute__((section("__TEXT,__dragoon_interp"), aligned(8)))
+#define DRAGOON_INTERP_SECTION __attribute__((section("__TEXT,__dragoon_interp,regular,pure_instructions"), aligned(8)))
 #elif defined(_WIN32)
 #define DRAGOON_INTERP_SECTION __attribute__((section(".di$a"), aligned(8)))
 #else
