@@ -17,6 +17,9 @@ dragoon-interp = { path = "../dragoon-interp" }
 dragoon-ir = { path = "../dragoon-ir" }
 dragoon-ppc = { path = "../dragoon-ppc" }
 dragoon-runtime = { path = "../dragoon-runtime" }
+
+# The JIT is for x86-64 only. Elsewhere there is the interpreter.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
 dragoon-x64 = { path = "../dragoon-x64" }
 
 [target.'cfg(windows)'.dependencies]

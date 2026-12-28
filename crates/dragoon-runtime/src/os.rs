@@ -17,11 +17,11 @@ pub enum Rights {
     Execute,
 }
 
-/// Bytes in a page (16 KiB on iOS, 4 KiB elsewhere).
-#[cfg(target_os = "ios")]
+/// Bytes in a page (16 KiB on iOS and some Android devices, 4 KiB elsewhere; the larger one is right for both of Android's).
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub const PAGE: usize = 16384;
 /// Bytes in a page.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub const PAGE: usize = 4096;
 /// The same for a large one.
 pub(crate) const LARGE: usize = 2 << 20;
@@ -41,6 +41,11 @@ impl Reserved {
     /// Reserves `size` bytes, a multiple of [`PAGE`]. Nothing can be touched yet.
     pub fn new(size: usize) -> Self {
         Self::reserve(0, size).unwrap_or_else(|| panic!("no address space: {}", std::io::Error::last_os_error()))
+    }
+
+    /// The same. None if there is not as much address space: [`std::io::Error::last_os_error`] says more.
+    pub fn try_new(size: usize) -> Option<Self> {
+        Self::reserve(0, size)
     }
 
     /// The same at this address, a multiple of 64 KiB. None if something is there.
@@ -78,12 +83,12 @@ impl Reserved {
 
     /// Says that these bytes are used so much that large pages would help. Only a hint: small ones work as well.
     pub(crate) fn prefer_large(&self, bytes: Range<usize>) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         unsafe {
             libc::madvise(self.start.add(bytes.start).cast(), bytes.len(), libc::MADV_HUGEPAGE);
         }
         // Windows only gives them to users with a special right.
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = bytes;
     }
 }
@@ -92,9 +97,10 @@ impl Reserved {
 impl Reserved {
     fn reserve(address: usize, size: usize) -> Option<Self> {
         let mut kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         (kind |= libc::MAP_NORESERVE);
         if address != 0 {
+            // Without it (the libc crate has no such name for Android) the address is a wish, and what is given is checked below.
             #[cfg(target_os = "linux")]
             (kind |= libc::MAP_FIXED_NOREPLACE);
         }

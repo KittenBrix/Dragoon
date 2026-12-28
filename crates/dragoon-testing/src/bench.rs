@@ -64,10 +64,10 @@ pub fn build(guest: &str, flags: &str) -> (Vec<u8>, u32) {
 }
 
 /// Counts the CPU cycles of this thread. Unlike time, they do not depend on the clock speed of the moment.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct Cycles(i32);
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Cycles {
     fn new() -> Self {
         // `perf_event_attr`: hardware event 0, counting only user code.
@@ -83,6 +83,22 @@ impl Cycles {
         let mut n = 0u64;
         assert_eq!(unsafe { libc::read(self.0, (&raw mut n).cast(), 8) }, 8);
         n
+    }
+}
+
+/// macOS and iOS have no such counter for programs without rights to it, so comparing speeds is not possible there. The rest
+/// of this crate, which the tests use, is.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+struct Cycles;
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+impl Cycles {
+    fn new() -> Self {
+        panic!("no cycle counter on this system");
+    }
+
+    fn now(&self) -> u64 {
+        0
     }
 }
 

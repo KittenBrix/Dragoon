@@ -1,7 +1,7 @@
-use crate::{Compute, Options, x64};
+use crate::{Compute, Marks, Options, x64};
 use dragoon_arm64::{FlagsAt, HELPERS, Host, Memory, Offsets, Step};
 use dragoon_engine::{Context, Decoder, Engine, Fetch};
-use dragoon_ir::guest::{Base, ByteMap, Space, Storage};
+use dragoon_ir::guest::{ByteMap, Space, Storage};
 use dragoon_ir::{Around, Function, Guest, Shape, Type};
 use dragoon_runtime::Exit;
 use std::ffi::c_void;
@@ -95,23 +95,6 @@ impl From<&Arm64Registers> for Offsets {
             exclusive: r.exclusive,
             value: r.value,
         }
-    }
-}
-
-/// `dragoon_marks`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-#[expect(missing_docs, reason = "the header has them")]
-pub struct Marks {
-    pub table: i32,
-    pub shift: u32,
-    pub beyond: u32,
-}
-
-impl From<&Marks> for ByteMap {
-    fn from(m: &Marks) -> Self {
-        let (shift, beyond) = (m.shift.try_into().unwrap(), m.beyond.try_into().unwrap());
-        Self { base: Base::Zero, offset: m.table, shift, beyond }
     }
 }
 

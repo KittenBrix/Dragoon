@@ -216,6 +216,7 @@ dragoon_engine *dragoon_ppc_new(const dragoon_options *options, const dragoon_pp
 
 /* Like dragoon_ppc_new, with a checked memory window, slow-path handlers and optional dirty marks. `memory` may be NULL for
  * the same open 4 GiB space as dragoon_ppc_new. */
+/* (Without a JIT for the host processor, which is x86-64 now, these two give NULL.) */
 dragoon_engine *dragoon_ppc_memory_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
                                        const dragoon_compute estimates[2], const dragoon_ppc_memory *memory);
 
@@ -242,10 +243,17 @@ typedef struct dragoon_interp_options {
     const dragoon_fast_window *fast_window;
     const dragoon_interp_chain *chains;
     size_t chain_count;
+    /* Where the guest's code can be, if not everywhere: the first pc (a multiple of 4), and the number of instructions, 0 for
+     * all 4 GiB. dragoon_table takes 8 bytes of address space for each, so 8 GiB for all, which is more than iOS gives an app.
+     * At a pc outside, dragoon_run returns DRAGOON_INTERPRET, even if there is a hook. dragoon_table's first entry is then
+     * for `link_start`. */
+    uint32_t link_start;
+    uint32_t link_count;
 } dragoon_interp_options;
 
 /* Like dragoon_ppc_new and dragoon_ppc_memory_new, using the threaded C interpreter backend. Emits bytecode into
- * non-executable data memory (never allocates executable memory) and pins r1 and r3 in host CPU registers. */
+ * non-executable data memory (never allocates executable memory) and pins r1 and r3 in host CPU registers. These give NULL
+ * if the process has no address space for the table (see `link_count`) and `memory`: ask for less then. */
 dragoon_engine *dragoon_ppc_interp_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
                                        const dragoon_compute estimates[2]);
 dragoon_engine *dragoon_ppc_interp_memory_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
