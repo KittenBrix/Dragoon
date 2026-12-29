@@ -104,8 +104,25 @@ impl Reserved {
             #[cfg(target_os = "linux")]
             (kind |= libc::MAP_FIXED_NOREPLACE);
         }
-        let start = unsafe { libc::mmap(address as *mut _, size, libc::PROT_NONE, kind, -1, 0) };
-        let given = Some(start).filter(|&s| s != libc::MAP_FAILED)?;
+        // Anywhere: the system only promises its own page (4 KiB on most Android phones), but offsets into the space are
+        // counted in PAGE (16 KiB there) and must give whole pages. So ask for one page more and give back the edges.
+        let spare = if address == 0 { PAGE } else { 0 };
+        let start = unsafe { libc::mmap(address as *mut _, size + spare, libc::PROT_NONE, kind, -1, 0) };
+        let mut given = Some(start).filter(|&s| s != libc::MAP_FAILED)?;
+        if spare != 0 {
+            let at = given as usize;
+            let aligned = at.next_multiple_of(PAGE);
+            unsafe {
+                if aligned > at {
+                    libc::munmap(at as *mut _, aligned - at);
+                }
+                let end = at + size + spare;
+                if end > aligned + size {
+                    libc::munmap((aligned + size) as *mut _, end - (aligned + size));
+                }
+            }
+            given = aligned as *mut _;
+        }
         // Dropped if it is somewhere else.
         let space = Self { start: given.cast(), size };
         (address == 0 || given as usize == address).then_some(space)
